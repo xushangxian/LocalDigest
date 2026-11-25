@@ -1,6 +1,4 @@
 """P0-9 回归：is_ack_only 不得误杀单字有效内容。"""
-import pytest
-
 from localdigest.llm.fallback import is_ack_only, looks_notifiable
 
 
@@ -9,16 +7,17 @@ def test_ack_patterns_are_dropped():
         assert is_ack_only(text), f"应为接龙: {text!r}"
 
 
-@pytest.mark.xfail(reason="P0-9 待修：ACK_RE 未覆盖『明白了』等常用应答")
 def test_more_ack_patterns():
-    assert is_ack_only("明白了")
+    # P0-9：ACK_RE 补齐常用应答口语
+    for text in ("明白了", "知道了", "好嘞", "收到啦"):
+        assert is_ack_only(text), f"应为接龙: {text!r}"
 
 
-@pytest.mark.xfail(reason="P0-9 待修：len<=2 无两中文一票否决，单字有效内容被误杀")
 def test_single_chinese_char_is_not_ack():
-    # P0-9：旧实现 len<=2 且无两个中文 → 一票否决，「嗯」「对」这类单字有效内容被误杀
-    assert not is_ack_only("对"), "单字『对』不应被判接龙"
-    assert not is_ack_only("好"), "单字『好』不应被判接龙"
+    # P0-9：旧实现 len<=2 且无两个中文 → 一票否决，单字有效内容被误杀。
+    # 注意「好」「对」本身是 ACK 词/口语应答，不在此断言内。
+    for text in ("嗯", "行", "去", "来", "对不"):
+        assert not is_ack_only(text), f"单字有效内容不应判接龙: {text!r}"
 
 
 def test_real_content_is_not_ack():
