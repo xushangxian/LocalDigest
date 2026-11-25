@@ -1,4 +1,12 @@
-"""单轮采集管道：源 → 判重 → LLM → 幂等写待办 → 推送。
+"""【已废弃】本文件是旧版采集管道副本，请勿使用。
+
+现行实现在 ``localdigest/pipeline/collect.py``。本副本的 ``apply_notices``
+调用签名已与新实现断裂（第 5 个参数从 ``ledger`` 变为 ``auto_approve``），
+误用会绕过人工审批直接写入待办。保留文件仅作历史记录，导入即报错。
+
+--- 以下为原始说明 ---
+
+单轮采集管道：源 → 判重 → LLM → 幂等写待办 → 推送。
 
 设计约束（阶段 4）：
 - **纯管道**：不持有互斥锁、不留模块级状态、不启动后台线程、不做密钥重试；
@@ -13,6 +21,11 @@
     result = collect_once(source=CtxSource(), ledger=Store(), judge=Backend(),
                           todo_repo=Repo(), push=Push(), now=time.time())
 """
+
+raise RuntimeError(
+    "顶层 pipeline.collect 已废弃：其 apply_notices 签名与新实现断裂，"
+    "误用会绕过人工审批。请改用 localdigest.pipeline.collect。"
+)
 
 from __future__ import annotations
 
