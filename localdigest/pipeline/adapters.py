@@ -36,7 +36,9 @@ class QQWechatSource:
             qq_only = {p for p in only_peers if not str(p).startswith(("wx:", "dt:"))}
         return iter_messages(self.qq_plain, only_peers=qq_only)
 
-    def wechat_messages(self, only_peers: set[str] | None = None) -> Iterable[Message] | None:
+    def wechat_messages(self, only_peers: set[str] | None = None,
+                        min_time: int | None = None,
+                        include_media: bool | None = None) -> Iterable[Message] | None:
         if self.wechat_dir is None or not self.wechat_dir.is_dir():
             return None
         if not any(self.wechat_dir.glob("msg_*.plain")):
@@ -44,7 +46,16 @@ class QQWechatSource:
         wx_only = None
         if only_peers is not None:
             wx_only = {p for p in only_peers if str(p).startswith("wx:")}
-        return iter_wechat_messages(self.wechat_dir, only_peers=wx_only)
+        # P0-17：图片/视频是否扫描，默认跟随 settings.media.wechat_media_enabled
+        if include_media is None:
+            try:
+                from localdigest.settings import get_media_config
+                include_media = bool(get_media_config().get("wechat_media_enabled", False))
+            except Exception:  # noqa: BLE001 —— 配置异常时保持默认关
+                include_media = False
+        # P0-18：min_time 下推到仓储层（老调用方不传时为 None，行为不变）
+        return iter_wechat_messages(self.wechat_dir, only_peers=wx_only,
+                                    min_time=min_time, include_media=include_media)
 
     def dingtalk_messages(self, only_peers: set[str] | None = None) -> Iterable[Message] | None:
         """钉钉明文消息流；未解密时返回 None（可选方法，与微信同惯例）。"""

@@ -97,13 +97,22 @@ def list_wechat_peers(msg_plain: str | Path,
 
 
 def iter_wechat_messages(msg_plain: str | Path,
-                         only_peers: set[str] | None = None) -> Iterable[Message]:
+                         only_peers: set[str] | None = None,
+                         min_time: int | None = None,
+                         include_media: bool = False) -> Iterable[Message]:
     """遍历微信明文消息库（文件或目录）里的文本消息（按时间升序）。
 
     ``only_peers``：原生会话名集合（不带 wx: 前缀，如 ``528686...@chatroom``）。
     只遍历这些会话对应的 ``Msg_<md5>`` 表——把会话过滤下推到「选表」层面，
     避免每轮全量解析十几万条无关消息（性能关键：实测占单轮耗时 70%+）。
     ``None`` = 全部；空集 = 都不遍历。
+
+    ``min_time``（P0-18）：时间下限（unix 秒）下推到 SQL，减少无关行解析；
+    区间左闭右开由调用方 collect._in_range 统一把关，这里用 ``>=`` 与之一致。
+
+    ``include_media``（P0-17）：是否纳入图片(3)/视频(43)。默认 False 只取
+    文本(1)+语音(34)；微信媒体拿不到 md5 无法富化，默认放开会浪费大量 token，
+    需用户在设置里显式开启（``media.wechat_media_enabled``）。
     """
     want = None
     if only_peers is not None:
@@ -128,13 +137,20 @@ def iter_wechat_messages(msg_plain: str | Path,
                     continue
                 # 语音（local_type=34）也纳入：正文只是元数据，音频本体由富化层
                 # 从 media_N.plain 取。server_id 是语音关联 VoiceInfo.svr_id 的键。
+                # P0-17：图片(3)/视频(43)默认不取，include_media=True 时才纳入。
+                types = "(1, 34, 3, 43)" if include_media else "(1, 34)"
+                where = f"local_type IN {types}"
+                args: list = []
+                if min_time is not None:
+                    where += " AND create_time >= ?"  # 左闭，与 collect._in_range 一致
+                    args.append(int(min_time))
                 try:
                     cols = {r[1] for r in conn.execute(f'PRAGMA table_info("{t}")')}
                     sel = ("local_id, local_type, real_sender_id, create_time, message_content"
                            + (", server_id" if "server_id" in cols else ""))
                     cur = conn.execute(
-                        f"SELECT {sel} FROM \"{t}\" "
-                        f"WHERE local_type IN (1, 34) ORDER BY create_time, local_id")
+                        f"SELECT {sel} FROM \"{t}\" WHERE {where} "
+                        f"ORDER BY create_time, local_id", args)
                 except sqlite3.Error:
                     continue
                 for r in cur:
