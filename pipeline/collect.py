@@ -22,12 +22,12 @@
                           todo_repo=Repo(), push=Push(), now=time.time())
 """
 
+from __future__ import annotations
+
 raise RuntimeError(
     "顶层 pipeline.collect 已废弃：其 apply_notices 签名与新实现断裂，"
     "误用会绕过人工审批。请改用 localdigest.pipeline.collect。"
 )
-
-from __future__ import annotations
 
 import sqlite3
 from dataclasses import asdict, dataclass, field
