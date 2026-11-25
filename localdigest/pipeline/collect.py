@@ -152,7 +152,8 @@ def collect_once(source: MessageSource, ledger: Ledger, judge: Judge,
                  on_error: Callable[[str], None] | None = None,
                  batch_enabled: bool = False,
                  cluster_window: int = 300,
-                 rules_config: dict | None = None) -> CollectResult:
+                 rules_config: dict | None = None,
+                 classifier_config: dict | None = None) -> CollectResult:
     """执行一轮采集。单条失败只记入 ``failed``，不中断整轮。
 
     ``rules_config``：P2 规则层配置（``settings.get_rules_config()``）；None 时
@@ -167,6 +168,11 @@ def collect_once(source: MessageSource, ledger: Ledger, judge: Judge,
     「补充/更正」延续语的消息聚成一簇，一次判定合并成一条待办（修复「通知→
     补充→更正」被拆成三条的问题）。默认 False 保持旧行为；单条簇一律走原
     逐条路径，批量判定失败也回退逐条，绝不丢消息。
+
+    ``classifier_config``：P4 分类器分流配置（``settings.get_classifier_config()``）；
+    None 时内部读取。分类器只在「富化后、LLM 前」按置信度分流：低于 drop_below
+    的消息直接丢弃不调 LLM；其余走 LLM。权重缺失/异常/逃生开关一律回落 LLM，
+    不改变现有判定语义。批量簇模式的代表消息同样先过分类器。
     """
     log = on_log or (lambda _m: None)
     warn = on_warn or (lambda _m: None)
@@ -179,6 +185,65 @@ def collect_once(source: MessageSource, ledger: Ledger, judge: Judge,
             rules_config = get_rules_config()
         except Exception:  # noqa: BLE001 —— 配置读不到则按默认全开
             rules_config = {}
+
+    # P4-C：分类器配置（None 时读 settings）。分类器的任何失败都在分流函数里吞掉，
+    # 这里只负责取配置；读不到按「强制全量 LLM」处理，绝不冒进丢弃。
+    if classifier_config is None:
+        try:
+            from localdigest.settings import get_classifier_config
+            classifier_config = get_classifier_config()
+        except Exception:  # noqa: BLE001
+            classifier_config = {"force_all_llm": True}
+    classifier_stats = {"drops": 0, "calls": 0, "direct": 0}
+
+    def _classifier_action(msg: Message, gname: str) -> str | None:
+        """返回 'drop'/'llm'/'direct'，分类器不可用或异常时返回 None（=走 LLM）。
+
+        文本用 shadow.build_window 构造，与训练时的 window_text 同格式（脱敏、
+        群名/时间/人名占位符），保证训练/预测分布一致。
+        """
+        if classifier_config.get("force_all_llm") or not classifier_config.get("enabled", True):
+            return None
+        try:
+            from localdigest.ml.classifier import classify_window, is_available
+            from localdigest.shadow import build_window
+            if not is_available():
+                return None
+            window, _, _ = build_window(msg, gname, None, identities.get(msg.peer))
+            decision = classify_window(
+                window,
+                drop_below=classifier_config.get("drop_below"),
+                direct_above=classifier_config.get("direct_above"))
+            if decision is None:
+                return None
+            classifier_stats["calls"] += 1
+            if decision.action == "drop":
+                classifier_stats["drops"] += 1
+                log(f"[分类器丢弃 msg#{msg.msg_id}] "
+                    f"p(通知)={decision.prob:.3f} < {decision.used_threshold}（不送 LLM）")
+                return "drop"
+            if decision.action == "direct":
+                # 直通默认关闭（meta 里 direct_above=None）。若显式开启，这里不真正
+                # 跳过 LLM——结构化抽取仍必须由 LLM 完成；仅记录为「高置信」提示，
+                # 实际动作同 llm。避免规则兜底拉低待办质量。
+                classifier_stats["direct"] += 1
+                log(f"[分类器高置信 msg#{msg.msg_id}] "
+                    f"p(通知)={decision.prob:.3f} ≥ {decision.used_threshold}（仍送 LLM 抽取）")
+                return "llm"
+            return "llm"
+        except Exception:  # noqa: BLE001 —— 分类器绝不能影响判定链
+            return None
+
+    def _classifier_drop(msg: Message, gname: str) -> None:
+        """分类器判丢弃：落负样本 + mark_analyzed，不进富化后的 LLM 判定。"""
+        ledger.mark_analyzed(msg)
+        try:
+            shadow_training = getattr(ledger, "shadow_training", None)
+            if callable(shadow_training):
+                shadow_training(msg, gname, [], None, identities.get(msg.peer),
+                                source="classifier")
+        except Exception:  # noqa: BLE001
+            pass
 
     # 富化能力指纹：开关/模型变化时让媒体消息重新走富化 + 判定（见 _media_signature）
     media_sig = _media_signature(media_config)
@@ -208,7 +273,13 @@ def collect_once(source: MessageSource, ledger: Ledger, judge: Judge,
                 created=result.created, pending_approval=result.pending_approval,
                 skipped_dedup=result.skipped_dedup, usage=_usage,
                 truncated=int(_trunc.get("llm_output", 0) + _trunc.get("todo_ops", 0)),
+                classifier_calls=classifier_stats["calls"],
+                classifier_drops=classifier_stats["drops"],
             )
+            if classifier_stats["calls"]:
+                log(f"[分类器本轮] 判定 {classifier_stats['calls']} 条，"
+                    f"丢弃 {classifier_stats['drops']} 条不送 LLM，"
+                    f"高置信 {classifier_stats['direct']} 条")
             shadow.purge_expired(todo_repo.connection())
         except Exception:  # noqa: BLE001 —— 影子表失败不影响任何判定/推送
             pass
@@ -466,6 +537,11 @@ def collect_once(source: MessageSource, ledger: Ledger, judge: Judge,
                     if callable(mark_failed):
                         mark_failed(msg)
                     return
+            # P4-C：分类器分流（富化后，文本已完整；失败检查后，不绕过退避）。
+            # 富化成功的媒体消息才进分类器，文本与训练窗口一致。
+            if not batch_enabled and _classifier_action(msg, gname) == "drop":
+                _classifier_drop(msg, gname)
+                return
             if batch_enabled:
                 pending.append((msg, gname, account))
             else:
@@ -493,6 +569,10 @@ def collect_once(source: MessageSource, ledger: Ledger, judge: Judge,
                     # 改期消息查既有事项标题，注入提示词让模型沿用原标题
                     titles = _titles_for(primary, gname, account)
                     if len(cluster) == 1:
+                        # P4-C：批量模式的单条簇同样过分类器（多消息簇保持 LLM 合并语义）。
+                        if _classifier_action(primary, gname) == "drop":
+                            _classifier_drop(primary, gname)
+                            continue
                         _judge_and_store(primary, gname, account=account)
                         continue
                     try:

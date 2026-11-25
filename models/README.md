@@ -28,8 +28,25 @@ models/
 
 `localdigest/media/asr.py` 当前从 HuggingFace 模型名加载；离线时改为传本地路径。
 
+## P4 通知分类器权重（sklearn，默认启用）
+
+```
+models/
+├── notice_classifier.joblib        # TF-IDF(char 1-3) + LogisticRegression
+└── notice_classifier.meta.json     # 训练指标与阈值校准（drop_below）
+```
+
+- 训练：`tools/train_classifier.py`（读 `data/digest.sqlite3` 的真实判定样本）。
+- 作用：只在富化后、LLM 前按置信度分流；低于 `drop_below`（默认 0.16）直接丢
+  弃不送 LLM，其余仍走 LLM 抽取结构化字段。高置信直通用 `direct_above`，默认
+  关闭（直通只能用规则兜底，会牺牲标题/时间的抽取质量）。
+- 逃生：`settings.json` → `ml.classifier.enabled=false` 或 `force_all_llm=true`
+  切回全量 LLM；权重缺失/损坏时自动降级全量 LLM，不会启动失败。
+- 权重仅 260KB，随包携带；训练数据集留在 `data/`，**不会**进安装包。
+
 ## 注意
 
-- 模型体积大（PaddleOCR 约几十 MB，whisper base 约 150MB），随包会显著增大安装包并提高
+- 媒体模型体积大（PaddleOCR 约几十 MB，whisper base 约 150MB），随包会显著增大安装包并提高
   Windows Defender 误报概率——建议代码签名或加白名单。
-- 默认三个开关全关，未开启时**不会加载任何模型**，不影响启动速度。
+- 媒体三个开关默认全关，未开启时**不会加载任何模型**，不影响启动速度。
+- 分类器权重随包携带但默认依赖其存在；缺失时静默降级全量 LLM（runlog 有提示）。

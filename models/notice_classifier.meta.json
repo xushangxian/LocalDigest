@@ -1,0 +1,50 @@
+{
+  "trained_at": "2026-11-25T17:47:58",
+  "sklearn_version": "1.9.1",
+  "n_samples": 528,
+  "n_positive": 147,
+  "n_negative": 381,
+  "n_train": 396,
+  "n_test": 132,
+  "sources": [
+    "llm",
+    "backfill",
+    "feedback"
+  ],
+  "features": {
+    "analyzer": "char",
+    "ngram_range": [
+      1,
+      3
+    ],
+    "min_df": 2,
+    "max_features": 60000
+  },
+  "c": 8.0,
+  "class_weight": "balanced",
+  "metrics": {
+    "n_test": 132,
+    "accuracy": 0.947,
+    "negative": {
+      "precision": 0.9681,
+      "recall": 0.9579,
+      "f1": 0.963
+    },
+    "positive": {
+      "precision": 0.8947,
+      "recall": 0.9189,
+      "f1": 0.9067
+    },
+    "confusion_matrix": {
+      "tn": 91,
+      "fp": 4,
+      "fn": 3,
+      "tp": 34
+    }
+  },
+  "thresholds": {
+    "drop_below": 0.16,
+    "direct_above": null
+  },
+  "note": "direct_above 默认关闭；直通只能用规则兜底抽取，会牺牲结构化质量"
+}

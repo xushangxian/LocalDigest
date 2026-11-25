@@ -83,6 +83,8 @@ def _run(msgs, rules_config):
     collect_once(
         source=FakeSource(msgs), ledger=ledger, judge=judge, todo_repo=repo,
         now=1000, only_peers={"g1"}, rules_config=rules_config,
+        # 本测试只验证规则层行为；强制全量 LLM 隔离 P4 分类器，避免真实权重干扰断言。
+        classifier_config={"force_all_llm": True},
         on_log=lambda _m: None,
     )
     return ledger, judge

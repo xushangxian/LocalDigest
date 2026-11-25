@@ -176,6 +176,35 @@ def get_ml_config() -> dict:
     }
 
 
+def get_classifier_config() -> dict:
+    """P4 分类器分流配置（settings.json 的 ``ml.classifier`` 分组）。
+
+    - ``enabled``：默认 True。权重缺失/损坏时推理层自动降级为全量 LLM，
+      所以「默认开」是安全的；设 False 可强制全量 LLM（逃生开关）。
+    - ``force_all_llm``：默认 False。设 True 时无视 enabled 与权重，一律走 LLM，
+      用于线上一旦怀疑分类器漏判时的紧急切回。
+    - ``drop_below`` / ``direct_above``：None 时取权重 meta 校准值；可显式覆盖。
+      ``direct_above`` 默认关闭：直通只能用规则兜底抽取，会牺牲结构化质量。
+    """
+    clf = (load_settings().get("ml") or {}).get("classifier") or {}
+    try:
+        drop = clf.get("drop_below")
+        drop = None if drop is None else float(drop)
+    except (TypeError, ValueError):
+        drop = None
+    try:
+        direct = clf.get("direct_above")
+        direct = None if direct is None else float(direct)
+    except (TypeError, ValueError):
+        direct = None
+    return {
+        "enabled": bool(clf.get("enabled", True)),
+        "force_all_llm": bool(clf.get("force_all_llm", False)),
+        "drop_below": drop,
+        "direct_above": direct,
+    }
+
+
 # ---------------------------------------------------------------- 推送
 
 def get_push_config() -> dict:

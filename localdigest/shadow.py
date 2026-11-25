@@ -95,6 +95,9 @@ CREATE INDEX IF NOT EXISTS idx_pipeline_metrics_time ON pipeline_metrics(round_a
 # 老库若已有同名表但缺列，追加迁移（不删不改名）
 MIGRATIONS: tuple[str, ...] = (
     "ALTER TABLE pipeline_metrics ADD COLUMN truncated INTEGER DEFAULT 0",
+    # P4-C：分类器本轮调用/丢弃计数（老库缺列时 record_metric 探测后不写）
+    "ALTER TABLE pipeline_metrics ADD COLUMN classifier_calls INTEGER DEFAULT 0",
+    "ALTER TABLE pipeline_metrics ADD COLUMN classifier_drops INTEGER DEFAULT 0",
 )
 
 DEFAULT_RETENTION_DAYS = 180
@@ -405,11 +408,12 @@ def record_training(conn: sqlite3.Connection, key: str, msg,
 def record_metric(conn: sqlite3.Connection, *, duration_ms: int,
                   found: int, processed: int, failed: int,
                   created: int, pending_approval: int, skipped_dedup: int,
-                  usage: dict | None = None, truncated: int = 0) -> None:
+                  usage: dict | None = None, truncated: int = 0,
+                  classifier_calls: int = 0, classifier_drops: int = 0) -> None:
     """写一行本轮聚合指标。``usage`` 来自 backend.usage（_UsageRecorder）。
 
-    ``truncated`` 为 P0-14 截断丢弃条数（llm_output + todo_ops），便于对账
-    「14 事项消息只建了 12 条」这类问题。
+    ``truncated`` 为 P0-14 截断丢弃条数；``classifier_calls/drops`` 为 P4 分类器
+    本轮判定/丢弃条数，便于对账省下的 LLM 调用。老库缺列时探测后不写，绝不报错。
     """
     try:
         u = dict(usage or {})
@@ -419,16 +423,15 @@ def record_metric(conn: sqlite3.Connection, *, duration_ms: int,
             acct = get_account()
         except Exception:  # noqa: BLE001
             pass
-        # P0-14：老库可能尚未补 truncated 列 → 探测后决定写不写，绝不因新列报错。
         cols = {r[1] for r in conn.execute("PRAGMA table_info(pipeline_metrics)")}
-        has_trunc = "truncated" in cols
+        extra_cols = [c for c in ("truncated", "classifier_calls", "classifier_drops")
+                      if c in cols]
         sql = (
             "INSERT INTO pipeline_metrics(round_at, account, duration_ms, found, processed, "
             "llm_calls, prompt_tokens, completion_tokens, total_tokens, usage_reported, "
             "rule_drops, failed, created, pending_approval, skipped_dedup"
-            + (", truncated" if has_trunc else "") + ") VALUES ("
-            + ("?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?" if has_trunc else "?,?,?,?,?,?,?,?,?,?,?,?,?,?,?")
-            + ")"
+            + ("".join(f", {c}" for c in extra_cols)) + ") VALUES ("
+            + ",".join("?" for _ in range(15 + len(extra_cols))) + ")"
         )
         params = [
             _iso(), acct, int(duration_ms), int(found), int(processed),
@@ -437,8 +440,9 @@ def record_metric(conn: sqlite3.Connection, *, duration_ms: int,
             1 if u.get("reported") else 0, int(u.get("rule_drops", 0)),
             int(failed), int(created), int(pending_approval), int(skipped_dedup),
         ]
-        if has_trunc:
-            params.append(int(truncated))
+        values = {"truncated": truncated, "classifier_calls": classifier_calls,
+                  "classifier_drops": classifier_drops}
+        params.extend(int(values[c]) for c in extra_cols)
         conn.execute(sql, params)
         conn.commit()
     except Exception as e:  # noqa: BLE001
