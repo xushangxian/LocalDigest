@@ -77,7 +77,6 @@ CREATE TABLE IF NOT EXISTS blocked_hashes (
     source_message_key TEXT,
     created_at TEXT
 );
-CREATE INDEX IF NOT EXISTS idx_blocked_msgkey ON blocked_hashes(source_message_key);
 
 -- P0-7：source_message_key（消息身份，稳定）与 request_hash（措辞哈希，易变）并存。
 -- 模型改标题后 request_hash 漂移，靠 source_message_key 仍能命中人工屏蔽/修正。
@@ -91,7 +90,12 @@ CREATE TABLE IF NOT EXISTS feedback (
     due_at TEXT,
     updated_at TEXT
 );
-CREATE INDEX IF NOT EXISTS idx_feedback_msgkey ON feedback(source_message_key);
+
+-- 注意：idx_blocked_msgkey / idx_feedback_msgkey 刻意不放在本 SCHEMA 脚本里。
+-- source_message_key 是后加列，老库的这两张表仍是无该列的旧结构；
+-- CREATE TABLE IF NOT EXISTS 不会重建旧表，若此处就 CREATE INDEX 会
+-- 「no such column: source_message_key」直接让 executescript 中断、程序起不来。
+-- 这两条索引改在迁移（ALTER TABLE 补列）之后建，见 ensure_schema_sync / init_db。
 
 -- 事件身份索引：把「原通知 + 多次改期」归一到同一件事，用于改期覆盖旧待办。
 -- event_key = hash(account|群|归一化标题)，刻意不含 due_at（时间变了仍是同一件事）。
@@ -166,14 +170,18 @@ def ensure_schema_sync(conn) -> None:
             conn.execute(stmt)
         except Exception:
             pass  # 列已存在
-    try:
-        conn.execute("CREATE INDEX IF NOT EXISTS idx_todos_account ON todos(account)")
-        conn.execute("CREATE INDEX IF NOT EXISTS idx_analysis_account ON analysis_log(account)")
-        # P0-7：老库补列后索引也要补建（新库由 SCHEMA 建，这里幂等兜底）
-        conn.execute("CREATE INDEX IF NOT EXISTS idx_blocked_msgkey ON blocked_hashes(source_message_key)")
-        conn.execute("CREATE INDEX IF NOT EXISTS idx_feedback_msgkey ON feedback(source_message_key)")
-    except Exception:
-        pass
+    # 索引统一在迁移之后建：source_message_key 是后加列，老库表旧结构下
+    # 在 SCHEMA 里建索引会报 no such column，故 SCHEMA 不含这两条，全在这里幂等补建。
+    for _idx in (
+        "CREATE INDEX IF NOT EXISTS idx_todos_account ON todos(account)",
+        "CREATE INDEX IF NOT EXISTS idx_analysis_account ON analysis_log(account)",
+        "CREATE INDEX IF NOT EXISTS idx_blocked_msgkey ON blocked_hashes(source_message_key)",
+        "CREATE INDEX IF NOT EXISTS idx_feedback_msgkey ON feedback(source_message_key)",
+    ):
+        try:
+            conn.execute(_idx)
+        except Exception:
+            pass  # 老库缺列等异常不阻断启动；下次补列成功后再建
     conn.commit()
 
 _conn: aiosqlite.Connection | None = None
@@ -192,6 +200,18 @@ async def init_db() -> None:
     _conn.row_factory = aiosqlite.Row
     await _conn.executescript(SCHEMA)
     await _apply_migrations()
+    # 索引统一在迁移之后建（同 ensure_schema_sync）：source_message_key 是后加列，
+    # 老库旧表结构下若在 SCHEMA 里建索引会报 no such column，故这里幂等补建。
+    for _idx in (
+        "CREATE INDEX IF NOT EXISTS idx_todos_account ON todos(account)",
+        "CREATE INDEX IF NOT EXISTS idx_analysis_account ON analysis_log(account)",
+        "CREATE INDEX IF NOT EXISTS idx_blocked_msgkey ON blocked_hashes(source_message_key)",
+        "CREATE INDEX IF NOT EXISTS idx_feedback_msgkey ON feedback(source_message_key)",
+    ):
+        try:
+            await _conn.execute(_idx)
+        except Exception:
+            pass  # 老库缺列等异常不阻断启动
     await _conn.commit()
     # P1 影子表：老库自动补齐。aiosqlite 须 await，不能复用同步的 shadow.ensure_schema
     try:
