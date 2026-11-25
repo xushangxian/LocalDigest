@@ -115,3 +115,41 @@ def test_shadow_write_failure_never_raises():
     shadow.record_metric(b, duration_ms=0, found=0, processed=0, failed=0,
                          created=0, pending_approval=0, skipped_dedup=0, usage={})
     shadow.purge_expired(b)
+
+
+def test_name_list_names_redacted_in_window():
+    """P3 隐私修复：OCR 名单里的真实姓名不能进训练样本。"""
+    text = ("[名单/图片文字识别]\n报名时间\n姓名\n班级\n"
+            "2026年11月23日18:00夏宏杰\nA25计算机1\n"
+            "2026年11月23日18:00赵瑜彤\nB24物理")
+    assert set(shadow.name_list_names(text)) == {"夏宏杰", "赵瑜彤"}
+    msg = _msg()
+    msg = Message(table=msg.table, msg_id=msg.msg_id, time=msg.time,
+                  peer=msg.peer, sender_uid="u", sender_nick="",
+                  elem_type=msg.elem_type, text=text, raw=b"")
+    window, _raw, _names = shadow.build_window(msg, "班级群")
+    assert "夏宏杰" not in window and "赵瑜彤" not in window
+    assert "班级群" not in window
+    assert "<PERSON_1>" in window and "<PERSON_2>" in window
+    assert "<GROUP>" in window
+
+
+def test_ordinary_text_not_treated_as_name_list():
+    """非名单消息不启用姓名提取，避免误伤「时间+事项词」。"""
+    assert shadow.name_list_names("11月26日18:30报名开始") == []
+
+
+def test_name_list_line_format_redacted():
+    """另一种 OCR 名单：姓名独占一行 + 下一行班级号，也必须脱敏。"""
+    text = ("[名单/图片文字识别]\n1、姓名\n2、班级\n"
+            "郑卓凌\nA26数科1\n赵瑜彤\nB24物理\n曾华龙\nB24数学3")
+    names = shadow.name_list_names(text)
+    assert {"郑卓凌", "赵瑜彤", "曾华龙"}.issubset(set(names))
+    assert "班级" not in names
+    msg = _msg()
+    msg = Message(table=msg.table, msg_id=msg.msg_id, time=msg.time,
+                  peer=msg.peer, sender_uid="u", sender_nick="",
+                  elem_type=msg.elem_type, text=text, raw=b"")
+    window, _raw, _n = shadow.build_window(msg, "班级群")
+    for name in ("郑卓凌", "赵瑜彤", "曾华龙"):
+        assert name not in window

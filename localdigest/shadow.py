@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 from datetime import datetime, timedelta, timezone
 from typing import Iterable
@@ -200,6 +201,30 @@ def redact(text: str, group_name: str = "",
     return out, mapping
 
 
+# OCR 名单快照里的姓名：跟在「日期时刻」后且独占一行。只对名单类消息启用，
+# 避免把正文里的「11月26日18:30报名开始」这类时间+事项词误当人名。
+_NAME_LIST_NAME_RE = re.compile(
+    r"(\d{4}[年/-]\d{1,2}[月/-]\d{1,2}日?\s*\d{1,2}:\d{2})\s*"
+    r"([\u4e00-\u9fa5]{2,4})(?=\r?\n|$)")
+# 第二种常见 OCR 名单：姓名独占一行，下一行是班级号（A26数科1 / B24数学2班）。
+_NAME_LIST_LINE_RE = re.compile(
+    r"(?m)^([\u4e00-\u9fa5]{2,4})[ \t]*\r?\n(?=[A-Za-z]\d{1,2}[^\n]*$)")
+_NAME_LIST_STOPWORDS = {"姓名", "班级", "报名时间", "报名时间姓名", "活动地点"}
+
+
+def name_list_names(content: str) -> list[str]:
+    """从 OCR 名单文本中提取姓名列，供脱敏替换（项目无 NER，只认这两种确定格式）。"""
+    if "[名单/图片文字识别]" not in (content or ""):
+        return []
+    out: list[str] = []
+    for pattern, group in ((_NAME_LIST_NAME_RE, 2), (_NAME_LIST_LINE_RE, 1)):
+        for m in pattern.finditer(content):
+            name = m.group(group)
+            if name not in _NAME_LIST_STOPWORDS and name not in out:
+                out.append(name)
+    return out
+
+
 def build_window(msg, group_name: str = "",
                  history_titles: list[str] | None = None,
                  identity: dict | None = None) -> tuple[str, str, list[str]]:
@@ -222,6 +247,10 @@ def build_window(msg, group_name: str = "",
 
     sender = str(getattr(msg, "sender_nick", "") or getattr(msg, "sender_uid", "") or "?")
     content = str(getattr(msg, "text", "") or "[非文本]")
+    # 名单类消息的姓名不在 sender/aliases 里：按确定格式提取后一并脱敏。
+    extra_names = name_list_names(content)
+    if extra_names:
+        names = list(dict.fromkeys(names + extra_names))
     line = f"[{_fmt_time(int(getattr(msg, 'time', 0) or 0))}][{sender}] {content}"
     redacted_line, _ = redact(line, group_name, names)
     # 群名恒替换为固定占位符，不保留原文（无论它是否出现在正文里）
@@ -394,8 +423,44 @@ def purge_expired(conn: sqlite3.Connection) -> None:
         _warn(f"purge_expired 失败：{type(e).__name__}: {e}")
 
 
+def training_stats(conn: sqlite3.Connection, gate_target: int = 500) -> dict:
+    """训练样本统计；P3 门禁只计真实样本，合成样本单独列示不计入。
+
+    来源口径：``synthetic`` = 合成（仅验证管线），其余（llm/rule/backfill）
+    均为真实判定的脱敏落库。表不存在时返回全 0，不抛异常。
+    """
+    stats = {
+        "total": 0, "real": 0, "synthetic": 0,
+        "positive": 0, "negative": 0, "real_positive": 0,
+        "by_source": {}, "gate_count": 0, "gate_target": int(gate_target),
+        "remaining": int(gate_target),
+    }
+    try:
+        rows = conn.execute(
+            "SELECT COALESCE(source,'llm') AS src, count(*) AS n, "
+            "       COALESCE(sum(CASE WHEN is_notice=1 THEN 1 ELSE 0 END),0) AS pos "
+            "FROM ml_training_data GROUP BY src").fetchall()
+    except Exception:  # noqa: BLE001 —— 影子表未建/老库缺表
+        return stats
+    for r in rows:
+        src = str(r["src"])
+        n, pos = int(r["n"]), int(r["pos"])
+        stats["by_source"][src] = n
+        stats["total"] += n
+        stats["positive"] += pos
+        if src == "synthetic":
+            stats["synthetic"] += n
+        else:
+            stats["real"] += n
+            stats["real_positive"] += pos
+    stats["negative"] = stats["total"] - stats["positive"]
+    stats["gate_count"] = stats["real"]
+    stats["remaining"] = max(0, int(gate_target) - stats["real"])
+    return stats
+
+
 __all__ = [
     "SCHEMA", "DEFAULT_RETENTION_DAYS", "ensure_schema", "platform_of",
-    "redact", "build_window", "record_message", "record_extract",
-    "record_training", "record_metric", "purge_expired",
+    "redact", "name_list_names", "build_window", "record_message", "record_extract",
+    "record_training", "record_metric", "purge_expired", "training_stats",
 ]
