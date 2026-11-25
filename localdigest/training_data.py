@@ -164,6 +164,42 @@ def check_gate(conn: sqlite3.Connection, *, target: int = 500,
     }
 
 
+def redact_existing(conn: sqlite3.Connection) -> dict:
+    """对已落库样本补做通用身份标识脱敏（wxid/手机号/@真实姓名）。
+
+    redact() 早期版本只脱敏群名与已知人名，漏了正文里自带的 wxid、手机号、
+    @昵称。本函数只跑正则标识脱敏（幂等），不动时间串/业务词，也不改标签字段
+    is_notice/source。返回各字段被改写的行数。
+    """
+    from . import shadow  # 局部导入避免与 shadow 模块的循环依赖
+
+    counts = {"window_text": 0, "title": 0, "label_json": 0}
+    fields = list(counts)
+    try:
+        rows = conn.execute(
+            "SELECT id, " + ", ".join(fields) + " FROM ml_training_data").fetchall()
+    except Exception:  # noqa: BLE001 —— 表不存在
+        return counts
+    for row in rows:
+        rid = row["id"] if hasattr(row, "keys") else row[0]
+        updates: dict[str, str] = {}
+        for i, field in enumerate(fields, start=1):
+            val = row[field] if hasattr(row, "keys") else row[i]
+            if not val:
+                continue
+            cleaned = shadow.redact_identifiers(str(val))
+            if cleaned != str(val):
+                updates[field] = cleaned
+        if updates:
+            sets = ", ".join(f"{k}=?" for k in updates)
+            conn.execute(f"UPDATE ml_training_data SET {sets} WHERE id=?",
+                         (*updates.values(), rid))
+            for k in updates:
+                counts[k] += 1
+    conn.commit()
+    return counts
+
+
 def clear_synthetic(conn: sqlite3.Connection) -> int:
     """删除全部合成样本，返回删除条数。"""
     try:

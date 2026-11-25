@@ -40,6 +40,46 @@ def test_redact_keeps_time_expression():
     assert set(mapping.values()) == {"张三", "李四"}, "群名未出现在文本中时不应产生映射"
 
 
+def test_redact_identifiers_wxid_phone_at_name():
+    """通用身份标识（wxid/手机号/@真实姓名）必须脱敏；角色白名单保留。"""
+    text = ("[时间][<PERSON_1>] wxid_abc123def456: 请@金前程 联系13812345678，"
+            "@所有人 明天开会")
+    out = shadow.redact_identifiers(text)
+    assert "wxid_abc123def456" not in out and "<UID>" in out
+    assert "13812345678" not in out and "<PHONE>" in out
+    assert "金前程" not in out and "@<MENTION>" in out
+    assert "@所有人" in out, "角色白名单不是隐私，须保留供分类器学习"
+    # 幂等：再跑一次结果不变
+    assert shadow.redact_identifiers(out) == out
+
+
+def test_redact_identifiers_idempotent_on_placeholder():
+    assert shadow.redact_identifiers("<UID> <PHONE> @<MENTION>") == \
+        "<UID> <PHONE> @<MENTION>"
+
+
+def test_redact_existing_cleans_stored_samples():
+    """已落库的历史样本补洗：改文本、不改标签/source。"""
+    from localdigest import training_data
+    c = _conn()
+    c.execute(
+        "INSERT INTO ml_training_data (sample_key,message_key,window_text,title,"
+        "label_json,is_notice,source,created_at,expires_at) VALUES (?,?,?,?,?,?,?,?,?)",
+        ("s1", "m1", "wxid_abc123def456 联系 13812345678", "wxid_abc123def456 通知",
+         '{"note":"@金前程"}', 1, "llm", "2026-01-01", "2027-01-01"))
+    c.commit()
+    counts = training_data.redact_existing(c)
+    assert counts["window_text"] == 1 and counts["title"] == 1
+    r = c.execute("SELECT window_text,title,label_json,is_notice,source "
+                  "FROM ml_training_data WHERE sample_key='s1'").fetchone()
+    assert "<UID>" in r["window_text"] and "13812345678" not in r["window_text"]
+    assert "<PHONE>" in r["window_text"] and "<UID>" in r["title"]
+    assert "金前程" not in r["label_json"]
+    assert r["is_notice"] == 1 and r["source"] == "llm", "补洗不得改标签/来源"
+    # 再跑一次不再改动（幂等）
+    assert training_data.redact_existing(c)["window_text"] == 0
+
+
 def test_message_and_extract_upsert():
     c = _conn()
     m = _msg()

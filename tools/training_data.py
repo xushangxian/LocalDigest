@@ -6,8 +6,10 @@
     .venv/Scripts/python.exe tools/training_data.py backfill
     .venv/Scripts/python.exe tools/training_data.py synthetic --count 500
     .venv/Scripts/python.exe tools/training_data.py clear-synthetic
+    .venv/Scripts/python.exe tools/training_data.py redact
 
 口径：synthetic 只用于跑通训练管线，不计入 P3 上线门禁；门禁只算真实样本。
+redact 对历史样本补做通用身份标识脱敏（wxid/手机号/@真实姓名），幂等可重跑。
 """
 from __future__ import annotations
 
@@ -42,6 +44,7 @@ def main() -> int:
     gen.add_argument("--count", type=int, default=500, help="生成条数（默认 500）")
     gen.add_argument("--seed", type=int, default=42, help="随机种子（默认 42）")
     sub.add_parser("clear-synthetic", help="删除全部合成样本")
+    sub.add_parser("redact", help="对已落库样本补做身份标识脱敏（幂等）")
 
     args = parser.parse_args()
     conn = _connect(args.db)
@@ -85,6 +88,11 @@ def main() -> int:
         elif args.command == "clear-synthetic":
             n = training_data.clear_synthetic(conn)
             print(f"已清除合成样本 {n} 条")
+        elif args.command == "redact":
+            c = training_data.redact_existing(conn)
+            print(f"身份标识补脱敏完成（幂等）："
+                  f"window_text {c['window_text']} 行、"
+                  f"title {c['title']} 行、label_json {c['label_json']} 行被改写")
         return 0
     finally:
         conn.close()

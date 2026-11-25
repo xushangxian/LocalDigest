@@ -170,6 +170,35 @@ def _expected_extractor(media_kind: str) -> str:
 
 # ---------------------------------------------------------------- 脱敏
 
+# 通用个人身份标识（不依赖 NER，正则确定匹配）。这些是硬隐私，必须脱敏：
+# - wxid_xxx / 微信原始 ID：可直接定位真实用户
+# - 手机号 1xx-xxxxxxxxx
+# - @提及里的真实姓名（排除「所有人/全体成员」等角色白名单，后者是通知信号）
+_ID_WXID_RE = re.compile(r"wxid_[A-Za-z0-9_]{6,}")
+_ID_PHONE_RE = re.compile(r"(?<!\d)1[3-9]\d{9}(?!\d)")
+_ID_AT_RE = re.compile(r"@([\u4e00-\u9fa5]{1,4})(?![\u4e00-\u9fa5])")
+_ID_AT_WHITELIST = {
+    "所有人", "全体成员", "全体", "大家", "各位", "班长", "同学",
+    "老师", "群主", "管理员", "辅导员", "室友",
+}
+
+
+def redact_identifiers(text: str) -> str:
+    """只脱敏通用身份标识（幂等，可重复跑）。群名/人名请用 redact()。
+
+    已在 redact() 末尾调用；单独暴露是为了对历史样本做一次性补洗。
+    """
+    if not text:
+        return text
+    out = _ID_WXID_RE.sub("<UID>", text)
+    out = _ID_PHONE_RE.sub("<PHONE>", out)
+
+    def _at(m: re.Match) -> str:
+        return m.group(0) if m.group(1) in _ID_AT_WHITELIST else "@<MENTION>"
+
+    return _ID_AT_RE.sub(_at, out)
+
+
 def redact(text: str, group_name: str = "",
            names: Iterable[str] = ()) -> tuple[str, dict[str, str]]:
     """脱敏文本：群名→<GROUP>，人名→<PERSON_n>；时间表达式原样保留。
@@ -198,6 +227,8 @@ def redact(text: str, group_name: str = "",
         token = f"<PERSON_{person_no}>"
         out = out.replace(name, token)
         mapping[token] = name
+    # 通用身份标识（wxid/手机号/@真实姓名）：正则确定匹配，幂等。
+    out = redact_identifiers(out)
     return out, mapping
 
 
