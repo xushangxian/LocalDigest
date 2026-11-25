@@ -183,13 +183,15 @@ def redact(text: str, group_name: str = "",
         out = out.replace(g, "<GROUP>")
         mapping["<GROUP>"] = g
 
-    # 人名：去重、去空、长度降序，长名先替换
+    # 人名：去重、去空、长度降序，长名先替换；编号独立于 <GROUP>，从 1 开始
     candidates = {str(n).strip() for n in names if n and str(n).strip()}
     candidates.discard(g)
+    person_no = 0
     for name in sorted(candidates, key=len, reverse=True):
         if len(name) < 2 or name not in out:
             continue
-        token = f"<PERSON_{len(mapping) + 1}>"
+        person_no += 1
+        token = f"<PERSON_{person_no}>"
         out = out.replace(name, token)
         mapping[token] = name
     return out, mapping
