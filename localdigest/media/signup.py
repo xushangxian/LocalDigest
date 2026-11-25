@@ -224,7 +224,15 @@ def derive_event_todo(conn, msg, name_result: dict, account: str = "") -> str:
     now = datetime.datetime.now(datetime.timezone.utc).isoformat()
     # 有明确开始时刻用真实时刻（15:30），否则退到日终；便于日历按 24h 排序+时间分割线。
     due_at = event_day + ("T" + clock + ":00" if clock else "T23:59:59")
-    rh = hashlib.sha256(("evt|" + bkey).encode("utf-8")).hexdigest()
+    # P0-19：派生审批的 request_hash 改用与主链同一生成函数（_sub_hash），
+    # 否则用户批准→删除派生待办时 blocked_hashes 记的是 evt|bkey 哈希，
+    # 而主链重新判定同一活动算出的是 _sub_hash 值，两者对不上 → 待办重生。
+    # 函数内 import 规避 pipeline → signup → pipeline 的循环依赖。
+    try:
+        from localdigest.llm.pipeline import _sub_hash
+        rh = _sub_hash(title, due_at, note, "activity", "mid")
+    except Exception:  # noqa: BLE001 —— 极端情况退回旧算法，不影响派生落库
+        rh = hashlib.sha256(("evt|" + bkey).encode("utf-8")).hexdigest()
 
     try:
         conn.execute(
