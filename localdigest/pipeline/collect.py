@@ -1,0 +1,486 @@
+"""单轮采集管道：源 → 判重 → LLM → 幂等写待办 → 推送。
+
+设计约束（阶段 4）：
+- **纯管道**：不持有互斥锁、不留模块级状态、不启动后台线程、不做密钥重试；
+  并发互斥与循环节拍在 ``runtime/collector_loop.py``。
+- 入参都是「可替换的能力」：消息源、台账、判定器、待办库、推送器。
+  测试可传 Fake，不启动 Frida/SQLCipher。
+- 写待办必须经 ``upsert_notice_todo``（不变量 1）；账号前缀由调用方设置
+  ``account_context`` 决定（不变量 2）。
+"""
+
+from __future__ import annotations
+
+import sqlite3
+from dataclasses import asdict, dataclass, field
+from typing import Callable, Iterable, Protocol
+
+from localdigest.core.parsers.messages import Message
+from localdigest.llm.pipeline import apply_notices
+from localdigest.processing.scheduler import scan_once
+
+
+def _media_signature(media_config: dict | None) -> str:
+    """富化能力指纹：OCR/ASR/附件开关 + ASR 模型任一变化即改变。
+
+    参与媒体消息的判重键。这样「之前 OCR 关闭时被当作占位文本分析过的图片」，
+    在用户开启 OCR 后会因指纹变化被重新判定，不再被永久跳过。
+    """
+    if not media_config:
+        return ""
+    return "|".join((
+        "ocr1" if media_config.get("ocr_enabled") else "ocr0",
+        "asr1" if media_config.get("asr_enabled") else "asr0",
+        "att1" if media_config.get("attachment_enabled") else "att0",
+        f"m={media_config.get('asr_model_size') or 'small'}",
+    ))
+
+
+# ---------------------------------------------------------------- 端口
+
+class MessageSource(Protocol):
+    def peers(self, only_peers: set[str] | None = None) -> Iterable[Message]:
+        """当前账号可读的 QQ 消息流。"""
+
+    def wechat_messages(self, only_peers: set[str] | None = None) -> Iterable[Message] | None:
+        """当前账号可读的微信消息流；未解密时返回 None。"""
+
+    def dingtalk_messages(self, only_peers: set[str] | None = None) -> Iterable[Message] | None:
+        """当前账号可读的钉钉消息流；未解密时返回 None（可选方法）。"""
+
+
+class Ledger(Protocol):
+    def record(self, msg: Message, media_signature: str = ""): ...
+    def mark_analyzed(self, msg: Message) -> None: ...
+    def record_scan(self, last_msg_id: int, total: int, pending: int) -> None: ...
+    def close(self) -> None: ...
+
+
+class Judge(Protocol):
+    def analyze(self, msg: Message, group_name: str) -> list[dict]:
+        """返回 0..N 条通知（空列表 = 非通知）。失败请直接抛异常。"""
+
+
+class TodoRepo(Protocol):
+    def connection(self) -> sqlite3.Connection: ...
+    def close(self) -> None: ...
+
+
+class PushChannel(Protocol):
+    def push_once(self) -> dict: ...
+
+
+class GroupNames(Protocol):
+    def qq_names(self) -> dict[str, str]: ...
+    def wechat_names(self) -> dict[str, str]: ...
+
+
+# ---------------------------------------------------------------- 结果
+
+@dataclass
+class CollectResult:
+    """单轮采集结果（``as_dict()`` 保留旧 worker 的 dict 契约）。"""
+
+    found: int = 0                 # 扫描到的消息总数（QQ + 微信）
+    new: int = 0                   # 需要处理的消息数（new + changed + pending）
+    skipped_dedup: int = 0         # 待办级去重跳过数
+    failed: int = 0                # LLM/写库失败的条数（下一轮重试）
+    created: int = 0               # 新建待办数
+    pending_approval: int = 0      # 进入审批队列数
+    pushed: int = 0
+    push_quiet: bool = False
+    msg_db_missing: bool = False
+    monitor_none: bool = False
+    busy: bool = False             # 仅由生命周期层在抢锁失败时置位
+    errors: list[str] = field(default_factory=list)
+
+    def as_dict(self) -> dict:
+        """兼容旧 ``collect_once`` 返回的键名（scanned/pending）。"""
+        data = asdict(self)
+        data["scanned"] = data["found"]
+        data["pending"] = data["new"]
+        return data
+
+
+# ---------------------------------------------------------------- 管道
+
+def collect_once(source: MessageSource, ledger: Ledger, judge: Judge,
+                 todo_repo: TodoRepo, now: float,
+                 push: PushChannel | None = None,
+                 only_peers: set[str] | None = None,
+                 min_time: int | None = None,
+                 peer_ranges: dict | None = None,
+                 auto_approve: bool = True,
+                 group_names: GroupNames | None = None,
+                 identities: dict | None = None,
+                 qq_account: str = "", wechat_account: str = "",
+                 dingtalk_account: str = "",
+                 close_resources: bool = True,
+                 media_config: dict | None = None,
+                 llm_config: dict | None = None,
+                 on_log: Callable[[str], None] | None = None,
+                 on_warn: Callable[[str], None] | None = None,
+                 on_error: Callable[[str], None] | None = None,
+                 batch_enabled: bool = False,
+                 cluster_window: int = 300) -> CollectResult:
+    """执行一轮采集。单条失败只记入 ``failed``，不中断整轮。
+
+    ``now`` 预留给调用方传入同一轮的时间基准（推送/相对时间）；
+    ``only_peers=None`` 表示不限范围，空集表示不扫描。
+    ``peer_ranges`` 为每会话独立时间段 {key:{start,end}}；某会话配置了就用它的
+    start/end，未配置沿用全局 ``min_time``。None 时行为与旧版完全一致。
+
+    ``batch_enabled``：开启「事件簇批量判定」——把同一会话、时间邻近、含
+    「补充/更正」延续语的消息聚成一簇，一次判定合并成一条待办（修复「通知→
+    补充→更正」被拆成三条的问题）。默认 False 保持旧行为；单条簇一律走原
+    逐条路径，批量判定失败也回退逐条，绝不丢消息。
+    """
+    log = on_log or (lambda _m: None)
+    warn = on_warn or (lambda _m: None)
+    error = on_error or (lambda _m: None)
+
+    # 富化能力指纹：开关/模型变化时让媒体消息重新走富化 + 判定（见 _media_signature）
+    media_sig = _media_signature(media_config)
+
+    result = CollectResult()
+
+    def _push() -> None:
+        if push is None:
+            return
+        try:
+            pushed = push.push_once()
+        except Exception as e:  # noqa: BLE001
+            result.errors.append(f"push: {type(e).__name__}: {e}")
+            error(f"推送失败：{type(e).__name__}: {e}")
+            return
+        result.push_quiet = bool(pushed.get("quiet"))
+        result.pushed = int(pushed.get("sent", 0))
+        if result.push_quiet:
+            log("当前处于免打扰时段，跳过网络推送")
+        elif result.pushed:
+            log(f"已推送 {result.pushed} 条到期提醒")
+
+    if not only_peers:
+        if only_peers is not None:
+            warn("监听范围为空，未扫描（请先在设置里勾选会话）")
+            result.monitor_none = True
+        _push()  # 即使不扫描也要跑一轮到期推送（与旧行为一致）
+        return result
+
+    # 阶段二.5：每会话独立时间段的过滤判定。未配置该会话时回退全局 min_time。
+    ranges = peer_ranges or {}
+    # 每群「我的身份」配置（peerKey → {display,aliases,role,note}）
+    identities = identities or {}
+
+    def _in_range(msg: Message) -> bool:
+        cfg = ranges.get(msg.peer)
+        if cfg is None:
+            return min_time is None or msg.time >= min_time
+        # 单群时段是对全局的「覆盖」而非「替换」：
+        # 起始留空 → 继承全局 min_time；结束留空 → 无上限（从起点一直监听）。
+        start = cfg.get("start")
+        if start is None:
+            start = min_time
+        end = cfg.get("end")
+        if start is not None and msg.time < start:
+            return False
+        if end is not None and msg.time > end:
+            return False
+        return True
+
+    names = dict(group_names.qq_names()) if group_names is not None else {}
+    wx_names = group_names.wechat_names() if group_names is not None else {}
+    if wx_names:
+        for k, v in wx_names.items():
+            names.setdefault("wx:" + k, v)
+    # 钉钉会话名（可选方法，兼容老 GroupNames Fake）
+    dt_names = (getattr(group_names, "dingtalk_names", lambda: {})()
+                if group_names is not None else {})
+    if dt_names:
+        for k, v in dt_names.items():
+            names.setdefault("dt:" + k, v)
+
+    from localdigest.account_context import get_account, set_account
+
+    prev_account = get_account()
+    set_account(qq_account)          # 台账/待办连接在 record() 时即绑定账号
+    conn = todo_repo.connection()
+    try:
+        from localdigest.llm.pipeline import has_approval_record
+
+        # 批量模式收集器：(msg, gname, account)。逐条模式不使用。
+        pending: list[tuple[Message, str, str]] = []
+
+        def _titles_for(msg: Message, gname: str, account: str):
+            """改期消息查同群既有事项标题（notice_events 全量），供模型沿用原标题。"""
+            try:
+                from localdigest.llm.pipeline import recent_notice_titles
+                from localdigest.llm.timeparse import is_correction as _is_corr
+                if _is_corr(msg.text or ""):
+                    return recent_notice_titles(conn, account, gname) or None
+            except Exception:  # noqa: BLE001 —— 查不到标题不影响判定
+                pass
+            return None
+
+        def _judge_and_store(msg: Message, gname: str,
+                            notices: list[dict] | None = None,
+                            cluster_correction: bool = False,
+                            account: str | None = None) -> None:
+            """判定（可传外部批量结果）+ 写库 + 标记 + 计数。失败走指数退避。"""
+            try:
+                if notices is None:
+                    titles = _titles_for(msg, gname, account or get_account())
+                    ident = identities.get(msg.peer)
+                    kwargs: dict = {}
+                    if titles:
+                        kwargs["history_titles"] = titles
+                    if ident:
+                        kwargs["my_identity"] = ident
+                    try:
+                        notices = judge.analyze(msg, gname, **kwargs)
+                    except TypeError:
+                        # 自定义/Fake Judge 不认新参数 → 逐级回退，保持旧行为
+                        try:
+                            notices = (judge.analyze(msg, gname, history_titles=titles)
+                                       if titles else judge.analyze(msg, gname))
+                        except TypeError:
+                            notices = judge.analyze(msg, gname)
+                if cluster_correction and notices:
+                    # 批量合并结果带修正信号 → 强制 is_correction 触发写库归并
+                    for n in notices:
+                        n["is_correction"] = True
+                # 名单类消息：用本群身份与 OCR 名单文本做程序化比对（不依赖 LLM）。
+                # 与「是否通知」解耦：纯名单图常被 LLM 判为 ignored（notices 为空），
+                # 但核对结果仍须留痕 —— 有通知则并入各通知，无通知则作为 ignored 行的附加字段。
+                name_extra: dict = {}
+                # 名单图「没我名字」是确定的程序化结论：优先级高于 LLM 的身份对错判断。
+                # 打通到 identity_relevance，使审批详情显示「与我无关」而不是「不确定」；
+                # 并强制该名单图消息本身不建审批（只留痕 ignored）。
+                name_not_mine = False
+                if "[名单/图片文字识别]" in (msg.text or ""):
+                    try:
+                        from localdigest.media.name_list import match_name_list
+                        nl = match_name_list(msg.text, identities.get(msg.peer),
+                                             snapshot_path=msg.media_path or "")
+                        name_extra = dict(nl)
+                        for n in notices:
+                            n.update(nl)
+                        log(f"[名单核对 msg#{msg.msg_id}] {nl.get('name_list_summary')}")
+                        if nl.get("name_list_result") == "not_found":
+                            name_not_mine = True
+                            reason = (nl.get("name_list_summary")
+                                      or "名单图中未找到你的名字")
+                            name_extra["identity_relevance"] = "unrelated"
+                            name_extra["relevance_reason"] = reason + "，判定与我无关"
+                            name_extra["suggest_action"] = "ignore"
+                            for n in notices:
+                                n["identity_relevance"] = "unrelated"
+                                n["relevance_reason"] = name_extra["relevance_reason"]
+                                n["suggest_action"] = "ignore"
+                            log(f"[名单无我 msg#{msg.msg_id}] 判定与我无关，不送审批")
+                    except Exception as e:  # noqa: BLE001 —— 名单匹配失败不影响判定
+                        error(f"[名单核对失败 msg#{msg.msg_id}] {type(e).__name__}: {e}")
+                # 名单图确认没我 → 清空其自身通知，不建审批；名单结论仍随 extra_analysis 留痕。
+                if name_not_mine:
+                    notices = []
+                outcomes = apply_notices(conn, msg, notices, gname, auto_approve,
+                                         extra_analysis=name_extra or None)
+                # 名单命中我 → 派生一条「活动日待办」审批（due_at=报名时的活动举办日）。
+                # 放在 apply_notices 之后，确保同群报名记录已入库可供关联。
+                if name_extra.get("name_list_result") == "selected":
+                    try:
+                        from localdigest.media.signup import derive_event_todo
+                        evt_key = derive_event_todo(conn, msg, name_extra,
+                                                    account=account or get_account())
+                        if evt_key:
+                            log(f"[名单命中→活动待办 msg#{msg.msg_id}] 已派生审批 {evt_key[:16]}")
+                    except Exception as e:  # noqa: BLE001
+                        error(f"[派生活动待办失败 msg#{msg.msg_id}] {type(e).__name__}: {e}")
+                ledger.mark_analyzed(msg)   # 失败不标记 → 下一轮 pending 重试
+            except Exception as e:  # noqa: BLE001 —— 留 pending，下轮重试（指数退避）
+                result.failed += 1
+                error(f"判定/写库失败，稍后重试：{type(e).__name__}: {e}")
+                mark_failed = getattr(ledger, "mark_failed", None)
+                if callable(mark_failed):
+                    mark_failed(msg)
+                raise
+            result.created += sum(1 for o in outcomes if o == "created")
+            result.skipped_dedup += sum(1 for o in outcomes if o == "skipped_dedup")
+            result.pending_approval += sum(1 for o in outcomes if o == "pending_approval")
+
+        def _enrich(msg: Message) -> Message:
+            # 阶段 13：媒体富化在 LLM 判定之前完成，失败降级为原 msg。
+            if media_config:
+                from localdigest.media.enrich import enrich_message
+                before = msg.text
+                msg = enrich_message(msg, media_config, llm_cfg=llm_config, on_log=log)
+                if msg.text != before:
+                    log(f"[富化 msg#{msg.msg_id}] 送入判定的文本已富化：{msg.text[:200]}")
+            return msg
+
+        def handler(msg: Message, account: str) -> None:
+            gname = names.get(msg.peer, msg.peer)
+            # 修复 A：已进入审批流程的消息不再重新判定（连富化/LLM 都省）。
+            if has_approval_record(conn, msg):
+                ledger.mark_analyzed(msg)
+                log(f"[跳过重判 msg#{msg.msg_id}] 已在审批流程，保留原审批项不重复判定")
+                return
+            msg = _enrich(msg)
+            if batch_enabled:
+                pending.append((msg, gname, account))
+            else:
+                _judge_and_store(msg, gname)
+
+        def flush_pending() -> None:
+            """批量模式：按账号+会话分簇，逐簇一次判定；失败回退逐条，绝不丢消息。"""
+            if not pending:
+                return
+            from localdigest.llm.cluster import group_messages, has_correction
+            # 探测 Judge 是否支持批量判定（与 mark_failed 探测同一惯例）
+            analyze_cluster = getattr(judge, "analyze_cluster", None)
+            by_account: dict[str, list[tuple[Message, str]]] = {}
+            for msg, gname, account in pending:
+                by_account.setdefault(account, []).append((msg, gname))
+            for account, items in by_account.items():
+                set_account(account)  # 不变量 2：写库/台账绑定正确账号
+                msgs = [m for m, _ in items]
+                gmap = {m.msg_id: g for m, g in items}
+                clusters = group_messages(msgs, window=cluster_window)
+                log(f"[批量判定] 账号 {account or '(默认)'}：{len(msgs)} 条 → {len(clusters)} 簇")
+                for cluster in clusters:
+                    primary = cluster.primary
+                    gname = gmap.get(primary.msg_id, primary.peer)
+                    # 改期消息查既有事项标题，注入提示词让模型沿用原标题
+                    titles = _titles_for(primary, gname, account)
+                    if len(cluster) == 1:
+                        _judge_and_store(primary, gname, account=account)
+                        continue
+                    try:
+                        if not callable(analyze_cluster):
+                            raise RuntimeError("judge 不支持批量判定，回退逐条")
+                        try:
+                            ckwargs: dict = {}
+                            if titles:
+                                ckwargs["history_titles"] = titles
+                            cident = identities.get(primary.peer)
+                            if cident:
+                                ckwargs["my_identity"] = cident
+                            notices = analyze_cluster(cluster.messages, gname,
+                                                      **ckwargs)
+                        except TypeError:
+                            notices = analyze_cluster(cluster.messages, gname)
+                        log(f"[批量合并] msg#{primary.msg_id} 簇内 {len(cluster)} 条"
+                            f"（跨度 {cluster.span}s）→ {len(notices or [])} 条通知")
+                        _judge_and_store(primary, gname, notices=notices,
+                                         cluster_correction=has_correction(cluster.messages),
+                                         account=account)
+                        for m in cluster.messages[1:]:  # 簇内其余消息已被代表消息覆盖
+                            ledger.mark_analyzed(m)
+                    except Exception as e:  # noqa: BLE001 —— 回退逐条
+                        error(f"[批量判定失败，回退逐条] {type(e).__name__}: {e}")
+                        for m in cluster.messages:
+                            try:
+                                _judge_and_store(m, gmap.get(m.msg_id, m.peer),
+                                                 account=account)
+                            except Exception:  # noqa: BLE001
+                                pass
+
+        def safe_handler(msg: Message, account: str) -> None:
+            try:
+                handler(msg, account)
+            except Exception:  # noqa: BLE001 —— 已记入 result.failed，继续下一条
+                pass
+
+        def _call_source(method_name: str, default=None):
+            """调用 source 的取流方法，优先下推监听范围；兼容旧签名/无此方法。
+
+            把「只扫描监听会话」下推到仓储层，避免每轮全量解析十几万条无关消息
+            （实测单轮 2.6s 中 1.9s 耗在此处）。时间范围仍由 Python 层 _in_range
+            二次过滤，保证失败重试/签名变化重扫等语义不变。
+            """
+            fn = getattr(source, method_name, None)
+            if fn is None:
+                return default
+            try:
+                return fn(only_peers=only_peers)
+            except TypeError:
+                return fn()  # 旧版 Fake source 不接 only_peers
+
+        qq_filter = {"peer": 0, "time": 0}
+
+        def _qq_keep(m: Message) -> bool:
+            if m.peer not in only_peers:
+                qq_filter["peer"] += 1
+                return False
+            if not _in_range(m):
+                qq_filter["time"] += 1
+                return False
+            return True
+
+        qq_msgs = (m for m in (_call_source("peers", iter(())) or ()) if _qq_keep(m))
+        qq_scan = scan_once("", ledger, lambda m: safe_handler(m, qq_account),
+                            messages=qq_msgs, media_signature=media_sig)
+        result.found += qq_scan.total
+        result.new += qq_scan.pending
+        log(f"QQ 过滤：不在监听范围 {qq_filter['peer']} 条、时间范围外 {qq_filter['time']} 条"
+            f" → 进入判重 {qq_scan.total} 条，判重跳过 {qq_scan.total - qq_scan.pending} 条，需处理 {qq_scan.pending} 条")
+
+        wx_msgs = _call_source("wechat_messages")
+        if wx_msgs is not None:
+            set_account(wechat_account)
+            wx_allowed = {p for p in only_peers if str(p).startswith("wx:")}
+            wx_filter = {"peer": 0, "time": 0}
+
+            def _wx_keep(m: Message) -> bool:
+                if m.peer not in wx_allowed:
+                    wx_filter["peer"] += 1
+                    return False
+                if not _in_range(m):
+                    wx_filter["time"] += 1
+                    return False
+                return True
+
+            stream = (m for m in wx_msgs if _wx_keep(m))
+            wx_scan = scan_once("", ledger, lambda m: safe_handler(m, wechat_account),
+                                messages=stream, media_signature=media_sig)
+            result.found += wx_scan.total
+            result.new += wx_scan.pending
+            log(f"微信过滤：不在监听范围 {wx_filter['peer']} 条、时间范围外 {wx_filter['time']} 条"
+                f" → 进入判重 {wx_scan.total} 条，判重跳过 {wx_scan.total - wx_scan.pending} 条，需处理 {wx_scan.pending} 条")
+
+        # ---- 钉钉（可选方法，老 Fake source 没有则跳过）----
+        dt_msgs = _call_source("dingtalk_messages")
+        if dt_msgs is not None:
+            set_account(dingtalk_account)
+            dt_allowed = {p for p in only_peers if str(p).startswith("dt:")}
+            dt_filter = {"peer": 0, "time": 0}
+
+            def _dt_keep(m: Message) -> bool:
+                if m.peer not in dt_allowed:
+                    dt_filter["peer"] += 1
+                    return False
+                if not _in_range(m):
+                    dt_filter["time"] += 1
+                    return False
+                return True
+
+            stream = (m for m in dt_msgs if _dt_keep(m))
+            dt_scan = scan_once("", ledger, lambda m: safe_handler(m, dingtalk_account),
+                                messages=stream, media_signature=media_sig)
+            result.found += dt_scan.total
+            result.new += dt_scan.pending
+            log(f"钉钉过滤：不在监听范围 {dt_filter['peer']} 条、时间范围外 {dt_filter['time']} 条"
+                f" → 进入判重 {dt_scan.total} 条，判重跳过 {dt_scan.total - dt_scan.pending} 条，需处理 {dt_scan.pending} 条")
+
+        # 批量模式：三段扫描收集完毕后统一分簇判定（逐条模式 pending 为空，无副作用）
+        flush_pending()
+    finally:
+        set_account(prev_account)
+        # 不在这里关闭台账/待办库：调用方可能复用同一对象（旧实现里 store 由
+        # worker 关闭、todo 连接由 run_pipeline 关闭）。生命周期归调用方。
+        if close_resources:
+            ledger.close()
+            todo_repo.close()
+
+    _push()
+    return result

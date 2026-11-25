@@ -1,0 +1,36 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# 敏感配置与运行数据
+.env
+data/
+logs/
+*.bak
+
+# 本地辅助文档（含真实群名/昵称/本机路径，勿入库）
+交接-新对话必读.md
+
+# 开发探针截图产物
+tools/qml_pages/*_shot.png
+
+# 本地工作区与工具缓存
+.workbuddy/
+.pytest_cache/
+
+# 打包产物
+dist/
+build/
+*.spec
+!LocalDigest.spec
+
+# IDE / 系统
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
+# 上游文档镜像（本机下载，勿入库）
+.evolve_docs/

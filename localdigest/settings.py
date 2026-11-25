@@ -1,0 +1,369 @@
+"""设置读取门面：监听范围 + AI 配置 + 推送 + 窗口行为 + 审批开关。
+
+持久化与账号上下文全部交给 :mod:`localdigest.settings_store`（唯一权威源）；
+本模块只保留「业务语义读取」（带默认值、限幅、格式校验），
+读取函数都是「settings 优先、.env 回退」。
+
+注意：本模块不直接读写 JSON 文件，也不要再新增旁路写入。
+"""
+
+from __future__ import annotations
+
+import sqlite3
+from pathlib import Path
+
+from localdigest import settings_store
+from localdigest.config import config
+
+
+def settings_path() -> Path:
+    return settings_store.settings_path()
+
+
+# 文件读写统一转调 settings_store（保留旧名字，调用方零改动）
+load_settings = settings_store.load_settings
+save_settings = settings_store.save_settings
+update_settings = settings_store.update_settings
+
+
+# ---------------------------------------------------------------- 监听范围（旧版全局值）
+
+def get_monitor_peers() -> set[str]:
+    return settings_store.store.legacy_monitor_peers()
+
+
+def get_start_time() -> int | None:
+    return settings_store.store.legacy_start_time()
+
+
+# ---------------------------------------------------------------- 审批
+
+def get_auto_approve() -> bool:
+    """AI 判定为通知后是否自动转待办。默认 False（需用户审批）。"""
+    return bool(load_settings().get("auto_approve", False))
+
+
+# ---------------------------------------------------------------- AI 配置
+
+def get_llm_config() -> dict:
+    env = load_settings().get("llm") or {}
+    return {
+        "backend": env.get("backend") or config.llm_backend or "ollama",
+        "ollama_endpoint": env.get("ollama_endpoint") or config.llm_ollama_endpoint,
+        "ollama_model": env.get("ollama_model") or config.llm_ollama_model,
+        "openai_endpoint": env.get("openai_endpoint") or config.llm_openai_endpoint,
+        "openai_api_key": env.get("openai_api_key") or config.llm_openai_api_key,
+        "openai_model": env.get("openai_model") or config.llm_openai_model,
+    }
+
+
+# ---------------------------------------------------------------- 媒体富化（阶段 13）
+
+def get_media_config() -> dict:
+    """图片 OCR / 语音 ASR / 附件摘要的开关 + 语音模型档位。
+
+    默认全关，避免没装重依赖就跑不起来。从 settings.json 的 ``media`` 分组读取；
+    开关字段缺失/类型异常一律按 False 处理，模型档位缺省为 ``small``（准确率优先），
+    保证旧配置（没有 media 段）行为不变。
+    """
+    env = load_settings().get("media") or {}
+    model = str(env.get("asr_model_size") or "small")
+    if model not in ("tiny", "base", "small", "medium"):
+        model = "small"
+    return {
+        "ocr_enabled": bool(env.get("ocr_enabled", False)),
+        "asr_enabled": bool(env.get("asr_enabled", False)),
+        "attachment_enabled": bool(env.get("attachment_enabled", False)),
+        "asr_model_size": model,
+    }
+
+
+def get_llm_config_for_media() -> dict:
+    """附件摘要复用主 LLM 配置。"""
+    return get_llm_config()
+
+
+# ---------------------------------------------------------------- 事件簇批量判定
+
+def get_batch_config() -> dict:
+    """事件簇合并判定开关。
+
+    开启后：同一会话、时间邻近、含「补充/更正」延续语的消息合并成一条待办
+    （修复「通知→补充→更正」被拆成三条的问题）。
+
+    - batch_enabled：是否开启，默认 True；
+    - cluster_window：分簇时间窗口（秒），默认 300，限幅 [10, 3600]；
+    - title_similarity：改期归并时标题相似度兜底阈值，默认 0.60，限幅 [0.4, 0.95]。
+      从 0.75 下调是为了让「教学研讨会」与「研讨会时间调整」这类措辞漂移也能命中；
+      仅在 is_correction 改期路径生效，且归一化标题长度 >=3 才用低阈值，避免误并。
+    """
+    env = load_settings().get("batch") or {}
+    try:
+        window = int(env.get("cluster_window", 300))
+    except (TypeError, ValueError):
+        window = 300
+    try:
+        sim = float(env.get("title_similarity", 0.60))
+    except (TypeError, ValueError):
+        sim = 0.60
+    return {
+        "batch_enabled": bool(env.get("batch_enabled", True)),
+        "cluster_window": max(10, min(3600, window)),
+        "title_similarity": max(0.4, min(0.95, sim)),
+    }
+
+
+# ---------------------------------------------------------------- AI 调试
+
+def get_ai_debug_prompt() -> str:
+    """AI 调试页的提示词（默认为内置 NOTICE_PROMPT，可编辑并保存）。
+
+    旧版提示词输出单个对象（含 is_notice 字段），与现在的「JSON 数组」协议不兼容，
+    检测到旧格式时自动回退到新版内置提示词。
+    """
+    from localdigest.llm import prompts
+    saved = ((load_settings().get("ai_debug") or {}).get("notice_prompt") or "").strip()
+    if saved and "【判定标准】" not in saved:
+        return prompts.NOTICE_PROMPT
+    return saved or prompts.NOTICE_PROMPT
+
+
+def save_ai_debug_prompt(text: str) -> None:
+    """保存 AI 调试页编辑后的提示词（存空串 = 回退内置默认）。"""
+    update_settings({"ai_debug": {"notice_prompt": text}})
+
+
+# ---------------------------------------------------------------- 推送
+
+def get_push_config() -> dict:
+    env = load_settings().get("push") or {}
+    return {
+        "wxpusher_token": env.get("wxpusher_token", config.push_wxpusher_token),
+        "serverchan_key": env.get("serverchan_key", config.push_serverchan_key),
+        "pushplus_token": env.get("pushplus_token", config.push_pushplus_token),
+        "quiet_start": env.get("quiet_start") or config.push_quiet_start,
+        "quiet_end": env.get("quiet_end") or config.push_quiet_end,
+    }
+
+
+# ---------------------------------------------------------------- 采集间隔
+
+def get_intervals() -> dict:
+    """后台采集节奏（秒）：扫描间隔 / 重新解密刷新间隔。"""
+    from localdigest.config import config
+    env = load_settings().get("intervals") or {}
+    try:
+        scan = int(env.get("scan_interval", config.scan_interval))
+    except (TypeError, ValueError):
+        scan = config.scan_interval
+    try:
+        refresh = int(env.get("refresh_interval", config.refresh_interval))
+    except (TypeError, ValueError):
+        refresh = config.refresh_interval
+    return {
+        "scan_interval": max(5, min(3600, scan)),
+        "refresh_interval": max(5, min(3600, refresh)),
+    }
+
+
+# ---------------------------------------------------------------- 提醒
+
+def get_notify_config() -> dict:
+    """桌面提醒配置：待审批 toast / 到期前提醒 / 提前分钟数。"""
+    env = load_settings().get("notify") or {}
+    try:
+        minutes = int(env.get("due_minutes", 30))
+    except (TypeError, ValueError):
+        minutes = 30
+    return {
+        "pending_toast": bool(env.get("pending_toast", True)),
+        "due_remind": bool(env.get("due_remind", True)),
+        "due_minutes": max(5, min(240, minutes)),
+    }
+
+
+# ---------------------------------------------------------------- 窗口行为
+
+def get_window_config() -> dict:
+    env = load_settings().get("window") or {}
+    return {
+        "always_on_top": bool(env.get("always_on_top", False)),
+        # 拖到屏幕边缘自动滑出。旧版有 dock_mode(sidebar/autohide) 两种模式，
+        # 现在统一成「贴边自动隐藏」，老配置一律视为开启。
+        "auto_hide": bool(env.get("auto_hide", True)),
+    }
+
+
+def get_always_on_top() -> bool:
+    return bool(get_window_config()["always_on_top"])
+
+
+# ---------------------------------------------------------------- 外观
+
+def get_appearance() -> dict:
+    env = load_settings().get("appearance") or {}
+    try:
+        opacity = float(env.get("opacity", 0.97))
+    except (TypeError, ValueError):
+        opacity = 0.97
+    try:
+        font_size = int(env.get("font_size", 12))
+    except (TypeError, ValueError):
+        font_size = 12
+    return {
+        "bg_color": env.get("bg_color", "#ffffff"),
+        "opacity": max(0.1, min(1.0, opacity)),
+        "accent": env.get("accent", "#0369A1"),
+        "font_size": max(12, min(20, font_size)),
+    }
+
+
+# ---------------------------------------------------------------- 清空数据
+
+def reset_collected(account: str | None = None) -> dict:
+    """清空已监听产出：去重台账 + 扫描进度 + agent 待办 + 判定日志（保留手建待办）。
+
+    account 为空 = 清全部（老行为）；传账号 key = 只清该账号。
+    """
+    from localdigest.processing.store import SCHEMA as PROC_SCHEMA
+    from localdigest.todos.store import SCHEMA as TODO_SCHEMA
+
+    db = Path(config.data_dir) / "digest.sqlite3"
+    conn = sqlite3.connect(db)
+    try:
+        conn.executescript(PROC_SCHEMA)
+        conn.executescript(TODO_SCHEMA)
+        if account:
+            conn.execute("DELETE FROM processed_messages WHERE account=?", (account,))
+            cur = conn.execute(
+                "DELETE FROM todos WHERE id LIKE 'agent:%' AND account=?", (account,))
+            conn.execute("DELETE FROM analysis_log WHERE account=?", (account,))
+        else:
+            conn.execute("DELETE FROM processed_messages")
+            cur = conn.execute("DELETE FROM todos WHERE id LIKE 'agent:%'")
+            conn.execute("DELETE FROM analysis_log")
+        conn.execute("DELETE FROM scan_progress")
+        agent_deleted = cur.rowcount
+        conn.commit()
+    finally:
+        conn.close()
+    return {"agent_todos_deleted": agent_deleted, "processed_cleared": True}
+
+
+# ---------------------------------------------------------------- 账号作用域
+
+# 读写入口只有 settings_store；本模块仅保留旧函数名做转发，签名不变。
+load_account_settings = settings_store.load_account_settings
+update_account_settings = settings_store.update_account_settings
+
+
+def _account_section(platform: str) -> dict:
+    key = settings_store.store.active_key(platform)
+    if not key:
+        return {}
+    return settings_store.store.account_section(key)
+
+
+def get_stored_monitor_peers(platform: str) -> set[str] | None:
+    """严格读取：只返回「该平台当前账号」自己的监听范围，绝不混入别的平台。
+
+    账号未知或尚未配置时返回 None（调用方自行决定回退策略）。
+    """
+    key = settings_store.store.active_key(platform)
+    if not key:
+        return None
+    return settings_store.store.monitor_peers(key)
+
+
+def get_account_monitor_peers(platform: str = "qq") -> set[str]:
+    """某平台当前账号的监听范围；未配置时回退按平台拆分的全局旧值。"""
+    return settings_store.store.account_peers(platform)
+
+
+def save_account_monitor_peers(peers, platform: str = "qq",
+                               start_time: int | None = None) -> None:
+    key = settings_store.store.active_key(platform) or f"{platform}:unbound"
+    settings_store.store.set_monitor_peers(key, peers, start_time)
+
+
+def get_account_start_time(platform: str = "qq") -> int | None:
+    """当前账号的起始时间；显式存了 null = 从头监听，不再回退旧全局值。"""
+    return settings_store.store.account_start_time_effective(platform)
+
+
+def get_effective_monitor_peers() -> set[str]:
+    """扫描用：QQ + 微信 两个当前账号的监听范围并集。"""
+    return settings_store.store.effective_peers()
+
+
+def get_effective_start_time() -> int | None:
+    """扫描用时间下限：取各账号中**最早**的起始时间。
+
+    - 任一账号显式设为「从头监听」(None) → 整体不设下限；
+    - 没配置该平台的账号（未登录）不参与，避免一个未登录的平台把下限清空。
+    """
+    return settings_store.store.effective_start_time()
+
+
+def get_effective_peer_ranges() -> dict:
+    """阶段二.5：扫描用，当前账号下每个会话的独立时间段 {key:{start,end}}。"""
+    return settings_store.store.effective_peer_ranges()
+
+
+def get_peer_range(key: str) -> tuple[int | None, int | None]:
+    """单个会话的生效时间段 (start, end)；未配置回退账号全局起点。
+
+    直接扫描各账号 section 找 key（peer key 全局唯一），不依赖 active_key，
+    避免账号发现时机不同导致「刚保存就查不到」。
+    """
+    registry = settings_store.store._raw_registry()
+    for acct, section in registry.items():
+        if not isinstance(section, dict):
+            continue
+        ranges = section.get("peer_ranges") or {}
+        if isinstance(ranges, dict) and key in ranges:
+            val = ranges[key]
+            if isinstance(val, dict):
+                return (settings_store._as_int(val.get("start")),
+                        settings_store._as_int(val.get("end")))
+    # 未单独配置：回退账号全局起点
+    for platform in settings_store.PLATFORMS:
+        acct = settings_store.store.active_key(platform)
+        if acct:
+            return settings_store.store.peer_range_effective(acct, key)
+    return None, None
+
+
+def save_peer_ranges(ranges: dict, platform: str = "qq") -> None:
+    """按平台保存每会话时间段。ranges 的 key 已含 wx: 前缀，由调用方分好组。"""
+    key = settings_store.store.active_key(platform) or f"{platform}:unbound"
+    settings_store.store.set_peer_ranges(key, ranges)
+
+
+def get_effective_peer_identities() -> dict:
+    """扫描用：当前账号下每个会话的「我的身份」配置 {key: {...}}。"""
+    return settings_store.store.effective_peer_identities()
+
+
+def get_peer_identity(key: str) -> dict:
+    """单个会话的身份配置；直接扫各账号 section，不依赖 active_key。"""
+    registry = settings_store.store._raw_registry()
+    for _acct, section in registry.items():
+        if not isinstance(section, dict):
+            continue
+        identities = section.get("peer_identities") or {}
+        if isinstance(identities, dict) and key in identities:
+            val = identities[key]
+            return dict(val) if isinstance(val, dict) else {}
+    return {}
+
+
+def save_peer_identities(identities: dict, platform: str = "qq") -> None:
+    """按平台保存每会话身份。key 已含 wx:/dt: 前缀，由调用方分好组。"""
+    key = settings_store.store.active_key(platform) or f"{platform}:unbound"
+    settings_store.store.set_peer_identities(key, identities)
+
+
+def migrate_peers_to_accounts() -> dict:
+    """把旧全局 monitor_peers 一次性搬进当前账号（只在账号配置里没有时执行）。"""
+    return settings_store.store.migrate_legacy_peers()

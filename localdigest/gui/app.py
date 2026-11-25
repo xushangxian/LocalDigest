@@ -1,0 +1,158 @@
+"""桌面 GUI 入口：单窗口 + 系统托盘 + 后台线程（worker + 极简日历 HTTP）。
+
+默认加载 QML 界面（``gui/qml/Main.qml`` + ``QmlWindow``）。
+保留 Widgets 旧界面作为回滚通道：``python -m localdigest --legacy-widgets``。
+
+注意导入顺序：FastAPI/pydantic 必须在 PySide6 之前加载——先 import PySide6 会让
+shiboken 的 import hook 在 pydantic 内部触发，导致 "partially initialized module"。
+"""
+
+from __future__ import annotations
+
+import sys
+import threading
+
+import localdigest.web.calendar_only  # noqa: F401  预热 FastAPI/pydantic
+import uvicorn
+from PySide6.QtWidgets import QApplication, QMenu, QSystemTrayIcon
+
+from localdigest.facade import LocalFacade
+
+
+def _spawn(target) -> None:
+    threading.Thread(target=target, daemon=True).start()
+
+
+def _make_tray(win, facade, app, icon) -> QSystemTrayIcon:
+    tray = QSystemTrayIcon(icon, app)
+    tray.setToolTip("LocalDigest")
+    menu = QMenu()
+    a_show = menu.addAction("打开窗口")
+    a_show.triggered.connect(win.show_and_raise)
+
+    def do_scan():
+        _spawn(facade.scan)
+
+    # 只有一项：facade.scan 就是「重新解密 QQ/微信快照 → 跑一轮扫描」，
+    # 原来「立即扫描」和「刷新数据并扫描」连的是同一个函数，属于纯重复入口。
+    a_scan = menu.addAction("立即扫描（刷新数据后扫描）")
+    a_scan.triggered.connect(do_scan)
+    menu.addSeparator()
+    a_quit = menu.addAction("退出")
+    a_quit.triggered.connect(app.quit)
+    tray.setContextMenu(menu)
+    tray.activated.connect(
+        lambda reason: win.show_and_raise() if reason == QSystemTrayIcon.Trigger else None)
+    tray.show()
+    return tray
+
+
+def main() -> int:
+    # 必须在 QApplication 创建前选定控件风格，否则自定义 background 会被原生
+    # 风格拒绝（E1）。位置错了这条修法完全无效，勿移动。
+    from localdigest.gui.qml_window import apply_quick_style
+
+    apply_quick_style()
+
+    app = QApplication.instance() or QApplication(sys.argv)
+    app.setQuitOnLastWindowClosed(False)
+
+    # 单实例：托盘程序重复启动会让两个进程同时扫描、重复建待办
+    try:
+        import ctypes
+        mutex = ctypes.windll.kernel32.CreateMutexW(
+            None, False, "LocalDigest.SingleInstance")
+        app._single_mutex = mutex  # 保持句柄存活
+        if ctypes.windll.kernel32.GetLastError() == 183:  # ERROR_ALREADY_EXISTS
+            from PySide6.QtWidgets import QMessageBox
+            QMessageBox.information(
+                None, "LocalDigest",
+                "LocalDigest 已经在运行（系统托盘里）。\n"
+                "请从托盘图标打开窗口，不要重复启动。")
+            return 0
+    except Exception:  # noqa: BLE001 —— 非 Windows / 取不到 API 时不做限制
+        pass
+
+    # 单机一体：GUI 与业务层同进程，只通过 AppFacade 调用
+    facade = LocalFacade()
+    facade.ensure_dirs()
+    facade.log_session_header()
+
+    facade.start_background()
+    from localdigest.web.calendar_only import app as _cal_app
+    _spawn(lambda: uvicorn.run(_cal_app, host=facade.host(), port=facade.port(),
+                               log_level="warning"))
+    facade.log(f"日历订阅服务已启动：{facade.subscription_url()}")
+
+    legacy = "--legacy-widgets" in sys.argv
+    if legacy:
+        from localdigest.gui.window import MainWindow
+
+        win = MainWindow(facade)
+        tray = _make_tray(win, facade, app, _tray_icon())
+        win.attach_tray(tray)
+        facade.log("GUI：Widgets 旧界面（--legacy-widgets）")
+    else:
+        from localdigest.gui.qml_bridge import Backend
+        from localdigest.gui.qml_window import DesktopNotifier, QmlWindow
+
+        backend = Backend(facade)
+        win = QmlWindow(backend)
+        tray = _make_tray(win, facade, app, _tray_icon())
+        notifier = DesktopNotifier(facade, win)
+        notifier.attach_tray(tray)
+        app._desktop_notifier = notifier  # 保持引用，避免被 GC
+        # 首次进入时把待办页数据拉到最新（页面自身只负责筛选状态）
+        backend.refreshTodos()
+        backend.refreshPendingCount()
+        facade.log("GUI：QML 界面（默认）")
+    win.show()
+    facade.log("托盘图标已就绪")
+    return app.exec()
+
+
+def _icon_from(name: str):
+    """从 qml 资源目录加载图标；资源缺失时返回空 QIcon（调用方回退）。"""
+    from pathlib import Path
+    from PySide6.QtGui import QIcon
+    path = Path(__file__).resolve().parent / "qml" / name
+    if not path.is_file():
+        return QIcon()
+    icon = QIcon(str(path))
+    return icon if not icon.isNull() else QIcon()
+
+
+def _tray_icon():
+    """系统托盘图标：用简化版（去掉小尺寸看不清的对勾徽记）。"""
+    from PySide6.QtGui import QColor, QIcon, QPainter, QPixmap
+    icon = _icon_from("tray.png")
+    if not icon.isNull():
+        return icon
+    pm = QPixmap(64, 64)
+    pm.fill(QColor(14, 165, 233))
+    p = QPainter(pm)
+    p.setRenderHint(QPainter.Antialiasing)
+    p.setBrush(QColor("white"))
+    p.drawRoundedRect(2, 2, 60, 60, 14, 14)
+    p.end()
+    return QIcon(pm)
+
+
+def _legacy_icon():
+    """旧界面窗口图标：与主界面一致，从 app.ico 加载，失败回退绘制。"""
+    from PySide6.QtGui import QColor, QIcon, QPainter, QPixmap
+    icon = _icon_from("app.ico")
+    if not icon.isNull():
+        return icon
+    pm = QPixmap(64, 64)
+    pm.fill(QColor(14, 165, 233))
+    p = QPainter(pm)
+    p.setRenderHint(QPainter.Antialiasing)
+    p.setBrush(QColor("white"))
+    p.drawRoundedRect(2, 2, 60, 60, 14, 14)
+    p.end()
+    return QIcon(pm)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

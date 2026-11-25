@@ -1,0 +1,16 @@
+[project]
+name = "localdigest"
+version = "0.3.2"
+description = "本地 IM 通知摘要与日程管理"
+requires-python = ">=3.11"
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+testpaths = ["tests"]
+# experimental/ 未验证、不维护、不参与主构建；需要时显式跑：
+#   pytest experimental/tests -m experimental
+addopts = "--ignore=experimental"
+markers = [
+    "experimental: 实验性（前后端分离种子），未验证、不维护、不计入主基线",
+]
