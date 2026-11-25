@@ -1,0 +1,35 @@
+fastapi>=0.115.0
+uvicorn[standard]>=0.30.0
+aiosqlite>=0.20.0
+python-dotenv>=1.0.0
+PySide6>=6.6.0
+Pillow>=10.0.0
+httpx>=0.27.0
+qrcode[pil]>=7.4.0
+zstandard>=0.22.0
+pycryptodome>=3.20.0
+
+# QQ NT 库解密（统一解密流程，替代手写 cipher.py；清华镜像有 cp3x-win_amd64 轮子）
+sqlcipher3
+
+# QQ NT 真机取钥（Frida hook nt_sqlite3_key_v2；一次性取钥用，取到后走 DPAPI 缓存）
+frida>=16.0.0
+
+# ---- 阶段 13：媒体富化（本地推理）----
+# 图片 OCR：RapidOCR（PPOCR 模型的 ONNXRuntime 移植，同精度但比 PaddleOCR 省 ~255MB）
+# 用户决策：弃用 paddleocr/paddlepaddle（打包 +300MB、内存 300~500MB）
+rapidocr-onnxruntime>=1.4.0
+onnxruntime>=1.16.0
+# 语音 ASR：faster-whisper（CTranslate2 本地推理，tiny 模型 ~75MB）
+faster-whisper>=1.0.0
+# QQ 语音是 SILK_V3 编码（磁盘 .amr），先解码成 PCM 再喂 whisper
+silk-python>=0.2.9
+# 语音转写结果繁体转简体（tiny 模型常输出繁体；纯 Python 轻量库，几十 KB）
+zhconv>=1.4.0
+# 附件解析：PDF / Word / Excel（解析库本身轻，摘要复用现有本地 LLM）
+pypdf>=4.0.0
+python-docx>=1.1.0
+openpyxl>=3.1.0
+
+# 说明：以上 OCR/ASR 依赖只在用户开启对应开关时才加载（懒加载单例），
+# 默认关闭不会拖慢启动、不占内存。whisper 模型首次使用下载到用户缓存目录。
