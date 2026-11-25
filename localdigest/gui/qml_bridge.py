@@ -1604,6 +1604,23 @@ class Backend(QObject):
     def toggleCalendarDayDetail(self, row: int) -> None:  # noqa: N802
         self._calendar_day_model.toggle_expanded(row)
 
+    @Slot(int, result="QVariantList")
+    def todoSources(self, row: int) -> list:  # noqa: N802
+        """P2-E：待办的全部来源消息（含改期消息），供详情展示。"""
+        todo_id = self._todos.id_at(row)
+        if not todo_id:
+            return []
+        try:
+            from localdigest.todos.store_sync import _conn
+            conn = _conn()
+            try:
+                from localdigest.todos.store import todo_sources
+                return todo_sources(conn, todo_id)
+            finally:
+                conn.close()
+        except Exception:  # noqa: BLE001
+            return []
+
     @Slot(int, result="QVariantMap")
     def todoRecord(self, row: int) -> dict:  # noqa: N802
         """编辑弹窗取整行字段（QML 不能直接调 model 的 Python 方法）。

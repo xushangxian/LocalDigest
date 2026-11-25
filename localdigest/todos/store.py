@@ -120,6 +120,19 @@ CREATE TABLE IF NOT EXISTS notice_event_history (
     changed_at TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_event_history_key ON notice_event_history(event_key);
+
+-- P2-E：待办↔消息 多对多溯源。todos.source_message_key 仅存主消息（兼容旧版），
+-- 改期/多条同事件消息通过本表全量关联，供待办详情列出「来源消息」。
+CREATE TABLE IF NOT EXISTS todo_message_links (
+    todo_id      TEXT NOT NULL,
+    message_key  TEXT NOT NULL,
+    account      TEXT DEFAULT '',
+    role         TEXT DEFAULT 'source',   -- source / correction / derived
+    created_at   TEXT DEFAULT (datetime('now')),
+    PRIMARY KEY (todo_id, message_key)
+);
+CREATE INDEX IF NOT EXISTS idx_todo_links_msg ON todo_message_links(message_key);
+CREATE INDEX IF NOT EXISTS idx_todo_links_todo ON todo_message_links(todo_id);
 """
 
 # 老库增量迁移：SQLite 无「ADD COLUMN IF NOT EXISTS」，靠 try 容错补齐后加的列
@@ -240,6 +253,33 @@ async def close_db() -> None:
     if _conn is not None:
         await _conn.close()
         _conn = None
+
+
+def link_todo_message(conn, todo_id: str, message_key: str | None,
+                      account: str = "", role: str = "source") -> None:
+    """P2-E：把一条来源消息关联到待办（幂等，旁路，异常全吞不影响主链）。
+
+    老库缺表时静默跳过——下次 ensure_schema_sync 建表后自然生效。
+    """
+    if not todo_id or not message_key:
+        return
+    try:
+        conn.execute(
+            "INSERT OR IGNORE INTO todo_message_links(todo_id, message_key, account, role) "
+            "VALUES(?,?,?,?)", (todo_id, message_key, account or "", role))
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def todo_sources(conn, todo_id: str) -> list[dict]:
+    """待办的全部来源消息（P2-E，供详情展示）。表不存在时返回空。"""
+    try:
+        rows = conn.execute(
+            "SELECT message_key, account, role, created_at FROM todo_message_links "
+            "WHERE todo_id=? ORDER BY created_at", (todo_id,)).fetchall()
+        return [dict(r) for r in rows]
+    except Exception:  # noqa: BLE001
+        return []
 
 
 async def create_todo(data: dict) -> dict:

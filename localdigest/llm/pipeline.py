@@ -1210,6 +1210,13 @@ def upsert_notice_todo(conn: sqlite3.Connection, op: dict) -> str:
                         (ekey, todo_id, acct, op.get("source_group", ""), norm))
                 except sqlite3.Error:
                     pass  # 老库无事件表：覆盖主记录仍生效，仅历史/索引缺失
+                # P2-E：改期消息也关联到同一待办（一条待办↔多条来源消息）
+                try:
+                    from localdigest.todos.store import link_todo_message
+                    link_todo_message(conn, todo_id, op.get("source_message_key"),
+                                      acct, "correction")
+                except Exception:  # noqa: BLE001
+                    pass
                 conn.commit()
                 op["updated_todo_id"] = todo_id
                 return "updated"
@@ -1279,6 +1286,15 @@ def upsert_notice_todo(conn: sqlite3.Connection, op: dict) -> str:
                 "ON CONFLICT(operation_id) DO NOTHING",
                 _base_vals)
     conn.commit()
+
+    # P2-E：多对多溯源——主消息 + 可能的改期消息都关联到该待办（旁路，异常全吞）
+    try:
+        from localdigest.todos.store import link_todo_message
+        link_todo_message(conn, tid, op.get("source_message_key"), acct, "source")
+        for _mk in (op.get("source_message_keys") or []):
+            link_todo_message(conn, tid, _mk, acct, "source")
+    except Exception:  # noqa: BLE001
+        pass
 
     # 新建成功后登记事件身份，供后续改期消息命中（老库无表则忽略）
     try:

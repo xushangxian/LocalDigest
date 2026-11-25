@@ -298,6 +298,12 @@ def approve(message_key: str, title: str | None = None) -> dict:
         conn.execute(
             "UPDATE analysis_log SET result='approved', todo_id=? WHERE message_key=?",
             (tid, message_key))
+        # P2-E：多对多溯源（旁路，异常全吞，老库无表自动跳过）
+        try:
+            from localdigest.todos.store import link_todo_message
+            link_todo_message(conn, tid, message_key, acct, "source")
+        except Exception:  # noqa: BLE001
+            pass
         conn.commit()
         return {"ok": True, "todo_id": tid, "title": final_title}
     finally:
