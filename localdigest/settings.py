@@ -75,6 +75,9 @@ def get_media_config() -> dict:
         "asr_enabled": bool(env.get("asr_enabled", False)),
         "attachment_enabled": bool(env.get("attachment_enabled", False)),
         "asr_model_size": model,
+        # P0-17：微信图片(3)/视频(43)默认不扫描——微信媒体拿不到 md5，无法富化，
+        # 放开会让占位文本大量进 LLM 浪费 token。P2 规则层就绪后用户显式开启。
+        "wechat_media_enabled": bool(env.get("wechat_media_enabled", False)),
     }
 
 
@@ -91,7 +94,9 @@ def get_batch_config() -> dict:
     开启后：同一会话、时间邻近、含「补充/更正」延续语的消息合并成一条待办
     （修复「通知→补充→更正」被拆成三条的问题）。
 
-    - batch_enabled：是否开启，默认 True；
+    - batch_enabled：是否开启，默认 False（P0-11）。事件簇合并一旦误并，
+      簇内第二条通知会被代表消息吞掉；规则层 + 共享词约束落地前默认关闭，
+      用户在设置里显式开启才启用批量判定。
     - cluster_window：分簇时间窗口（秒），默认 300，限幅 [10, 3600]；
     - title_similarity：改期归并时标题相似度兜底阈值，默认 0.60，限幅 [0.4, 0.95]。
       从 0.75 下调是为了让「教学研讨会」与「研讨会时间调整」这类措辞漂移也能命中；
@@ -107,7 +112,7 @@ def get_batch_config() -> dict:
     except (TypeError, ValueError):
         sim = 0.60
     return {
-        "batch_enabled": bool(env.get("batch_enabled", True)),
+        "batch_enabled": bool(env.get("batch_enabled", False)),
         "cluster_window": max(10, min(3600, window)),
         "title_similarity": max(0.4, min(0.95, sim)),
     }

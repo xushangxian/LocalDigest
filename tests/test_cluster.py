@@ -23,15 +23,25 @@ def test_continuation_words_merge():
     assert has_correction(clusters[0].messages)
 
 
-@pytest.mark.xfail(reason="P0-11 待修：60s 内双方≤60字即并簇，不校验共享事项词")
 def test_independent_topics_do_not_merge():
-    # 短文本同分钟内不应把两件无关事并成一簇
+    """P0-11：60s 内双方≤60字但无共享事项词/时间词 → 不并簇（防误吞第二条）。"""
     msgs = [
         _msg(1, 1000, "周五开会"),
         _msg(2, 1040, "交电费"),
     ]
     clusters = group_messages(msgs)
     assert len(clusters) == 2, "独立事项不应并簇"
+
+
+def test_shared_topic_short_messages_do_merge():
+    """P0-11：共享事项词的两条短消息仍可并簇（保留「通知→补充」合并能力）。"""
+    msgs = [
+        _msg(1, 1000, "周五开会"),
+        _msg(2, 1040, "开会地点改成301"),
+    ]
+    clusters = group_messages(msgs)
+    assert len(clusters) == 1
+    assert len(clusters[0]) == 2
 
 
 def test_different_peer_never_merge():

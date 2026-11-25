@@ -37,6 +37,27 @@ def _media_signature(media_config: dict | None) -> str:
     ))
 
 
+def in_time_range(ts: int, cfg: dict | None,
+                  global_min_time: int | None = None) -> bool:
+    """P0-18：时间范围判定，区间统一左闭右开 ``[start, end)``。
+
+    单群时段是对全局的「覆盖」而非「替换」：起始留空 → 继承全局 min_time；
+    结束留空 → 无上限。边界消息（正好等于 end）被排除，避免与仓储层下推的
+    ``create_time >= min_time`` 语义冲突导致重复。
+    """
+    if cfg is None:
+        return global_min_time is None or ts >= global_min_time
+    start = cfg.get("start")
+    if start is None:
+        start = global_min_time
+    end = cfg.get("end")
+    if start is not None and ts < start:
+        return False
+    if end is not None and ts >= end:
+        return False
+    return True
+
+
 # ---------------------------------------------------------------- 端口
 
 class MessageSource(Protocol):
@@ -164,12 +185,16 @@ def collect_once(source: MessageSource, ledger: Ledger, judge: Judge,
             backend = getattr(judge, "backend", None)
             if backend is not None:
                 _usage.update(getattr(backend, "usage", {}) or {})
+            # P0-14：读取本轮截断计数（读后清零），写进 metrics 便于对账
+            from localdigest.llm.pipeline import take_truncation_stats
+            _trunc = take_truncation_stats()
             shadow.record_metric(
                 todo_repo.connection(),
                 duration_ms=int((time.monotonic() - _t0) * 1000),
                 found=result.found, processed=result.new, failed=result.failed,
                 created=result.created, pending_approval=result.pending_approval,
                 skipped_dedup=result.skipped_dedup, usage=_usage,
+                truncated=int(_trunc.get("llm_output", 0) + _trunc.get("todo_ops", 0)),
             )
             shadow.purge_expired(todo_repo.connection())
         except Exception:  # noqa: BLE001 —— 影子表失败不影响任何判定/推送
@@ -205,20 +230,7 @@ def collect_once(source: MessageSource, ledger: Ledger, judge: Judge,
     identities = identities or {}
 
     def _in_range(msg: Message) -> bool:
-        cfg = ranges.get(msg.peer)
-        if cfg is None:
-            return min_time is None or msg.time >= min_time
-        # 单群时段是对全局的「覆盖」而非「替换」：
-        # 起始留空 → 继承全局 min_time；结束留空 → 无上限（从起点一直监听）。
-        start = cfg.get("start")
-        if start is None:
-            start = min_time
-        end = cfg.get("end")
-        if start is not None and msg.time < start:
-            return False
-        if end is not None and msg.time > end:
-            return False
-        return True
+        return in_time_range(msg.time, ranges.get(msg.peer), min_time)
 
     names = dict(group_names.qq_names()) if group_names is not None else {}
     wx_names = group_names.wechat_names() if group_names is not None else {}
@@ -351,15 +363,18 @@ def collect_once(source: MessageSource, ledger: Ledger, judge: Judge,
             result.skipped_dedup += sum(1 for o in outcomes if o == "skipped_dedup")
             result.pending_approval += sum(1 for o in outcomes if o == "pending_approval")
 
-        def _enrich(msg: Message) -> Message:
+        def _enrich(msg: Message) -> tuple[Message, dict]:
             # 阶段 13：媒体富化在 LLM 判定之前完成，失败降级为原 msg。
+            # P0-16：status_box 精确回填 done/skipped/failed，供影子表与 pending 决策。
+            status_box: dict = {"status": "none", "reason": ""}
             if media_config:
                 from localdigest.media.enrich import enrich_message
                 before = msg.text
-                msg = enrich_message(msg, media_config, llm_cfg=llm_config, on_log=log)
+                msg = enrich_message(msg, media_config, llm_cfg=llm_config,
+                                     on_log=log, status_box=status_box)
                 if msg.text != before:
                     log(f"[富化 msg#{msg.msg_id}] 送入判定的文本已富化：{msg.text[:200]}")
-            return msg
+            return msg, status_box
 
         _MEDIA_PLACEHOLDERS = ("[图片]", "[语音]", "[文件]", "[视频]", "[非文本]")
 
@@ -382,18 +397,32 @@ def collect_once(source: MessageSource, ledger: Ledger, judge: Judge,
                 ledger.mark_analyzed(msg)
                 return
             had_media = bool(getattr(msg, "media_kind", ""))
-            msg = _enrich(msg)
+            msg, _enrich_status = _enrich(msg)
             # P1 影子落库：回填富化结果状态（旁路，getattr 探测，失败不影响判定）
             if had_media:
                 try:
                     shadow_extract = getattr(ledger, "shadow_extract", None)
                     if callable(shadow_extract):
-                        text = (msg.text or "").strip()
-                        status = ("skipped" if text.startswith(_MEDIA_PLACEHOLDERS)
-                                  else "done")
-                        shadow_extract(msg, status)
+                        # P0-16：用富化层的精确状态；老 Fake 无 status_box 时
+                        # 退回按占位符文本推测（保持旧行为）。
+                        _st = _enrich_status.get("status")
+                        if not _st:
+                            text = (msg.text or "").strip()
+                            _st = ("skipped" if text.startswith(_MEDIA_PLACEHOLDERS)
+                                   else "done")
+                        shadow_extract(msg, _st)
                 except Exception:  # noqa: BLE001
                     pass
+                # P0-16：富化失败（开关已开但缓存未命中/模型异常）→ 消息保持
+                # pending 不判定，避免占位文本被判 ignored 后永久 analyzed。
+                # 用 mark_failed 加指数退避，防止每轮都跑昂贵 OCR/ASR。
+                if _enrich_status.get("status") == "failed":
+                    log(f"[富化失败保持待处理 msg#{msg.msg_id}] "
+                        f"原因={_enrich_status.get('reason')}，本轮不送 LLM，退避后重试")
+                    mark_failed = getattr(ledger, "mark_failed", None)
+                    if callable(mark_failed):
+                        mark_failed(msg)
+                    return
             if batch_enabled:
                 pending.append((msg, gname, account))
             else:
@@ -439,11 +468,24 @@ def collect_once(source: MessageSource, ledger: Ledger, judge: Judge,
                             notices = analyze_cluster(cluster.messages, gname)
                         log(f"[批量合并] msg#{primary.msg_id} 簇内 {len(cluster)} 条"
                             f"（跨度 {cluster.span}s）→ {len(notices or [])} 条通知")
+                        # P0-10：簇判定成功时，代表消息承载了合并结果（会被 mark_analyzed）。
+                        # 非代表消息分两类：
+                        #   - 延续语（补充/更正/改到...）：必然是对上文同一事件的增量描述，
+                        #     已被合并结果覆盖 → mark_analyzed；
+                        #   - 规则 b 并入的短消息（无延续词）：虽共享信号，但模型可能只
+                        #     输出了其中一条，另一条被吞 → 保持 pending，下一轮逐条兜底，
+                        #     绝不无条件 analyzed（台账去重会挡住正常的重复）。
+                        from localdigest.llm.cluster import is_continuation
                         _judge_and_store(primary, gname, notices=notices,
                                          cluster_correction=has_correction(cluster.messages),
                                          account=account)
-                        for m in cluster.messages[1:]:  # 簇内其余消息已被代表消息覆盖
-                            ledger.mark_analyzed(m)
+                        for m in cluster.messages[1:]:
+                            if is_continuation(m) or not notices:
+                                # 延续语必被覆盖；或整簇判非通知（notices 为空）→ 一起 analyzed
+                                ledger.mark_analyzed(m)
+                            else:
+                                log(f"[簇内保留 msg#{m.msg_id}] 非延续语且簇判定有 {len(notices)} 条通知，"
+                                    f"保持 pending 由下一轮逐条判定兜底，避免误并吞消息")
                     except Exception as e:  # noqa: BLE001 —— 回退逐条
                         error(f"[批量判定失败，回退逐条] {type(e).__name__}: {e}")
                         for m in cluster.messages:
@@ -459,20 +501,26 @@ def collect_once(source: MessageSource, ledger: Ledger, judge: Judge,
             except Exception:  # noqa: BLE001 —— 已记入 result.failed，继续下一条
                 pass
 
-        def _call_source(method_name: str, default=None):
+        def _call_source(method_name: str, default=None, **extra):
             """调用 source 的取流方法，优先下推监听范围；兼容旧签名/无此方法。
 
             把「只扫描监听会话」下推到仓储层，避免每轮全量解析十几万条无关消息
             （实测单轮 2.6s 中 1.9s 耗在此处）。时间范围仍由 Python 层 _in_range
             二次过滤，保证失败重试/签名变化重扫等语义不变。
+
+            P0-18：``extra`` 用于向微信下推 min_time；老 Fake source 不接这些
+            关键字参数时逐级回退，保证兼容。
             """
             fn = getattr(source, method_name, None)
             if fn is None:
                 return default
             try:
-                return fn(only_peers=only_peers)
+                return fn(only_peers=only_peers, **extra)
             except TypeError:
-                return fn()  # 旧版 Fake source 不接 only_peers
+                try:
+                    return fn(only_peers=only_peers)
+                except TypeError:
+                    return fn()  # 更老的 Fake source 连 only_peers 都不接
 
         qq_filter = {"peer": 0, "time": 0}
 
@@ -493,7 +541,9 @@ def collect_once(source: MessageSource, ledger: Ledger, judge: Judge,
         log(f"QQ 过滤：不在监听范围 {qq_filter['peer']} 条、时间范围外 {qq_filter['time']} 条"
             f" → 进入判重 {qq_scan.total} 条，判重跳过 {qq_scan.total - qq_scan.pending} 条，需处理 {qq_scan.pending} 条")
 
-        wx_msgs = _call_source("wechat_messages")
+        # P0-18：min_time 下推到微信仓储层，减少无关行解析；Python 层 _in_range
+        # 仍做左闭右开二次过滤，二者用同一个 min_time，边界一致。
+        wx_msgs = _call_source("wechat_messages", min_time=min_time)
         if wx_msgs is not None:
             set_account(wechat_account)
             wx_allowed = {p for p in only_peers if str(p).startswith("wx:")}
