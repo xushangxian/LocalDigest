@@ -1990,7 +1990,8 @@ class Backend(QObject):
 
     @Slot(bool)
     def setAutoApprove(self, on: bool) -> None:  # noqa: N802
-        self._facade.update_settings({"llm": {"auto_approve": bool(on)}})
+        # settings.auto_approve() 从顶层读取；必须写顶层键，嵌套在 llm 下会让开关失效。
+        self._facade.update_settings({"auto_approve": bool(on)})
         self._settings["auto_approve"] = bool(on)
         self.settingsSaved.emit(True, "自动审批已" + ("开启" if on else "关闭"))
 
@@ -2109,10 +2110,18 @@ class Backend(QObject):
     @Slot()
     def clearCollected(self) -> None:  # noqa: N802
         result = self._facade.reset_collected() or {}
-        removed = int(result.get("removed") or 0) if isinstance(result, dict) else 0
+        # settings.reset_collected() 返回 agent_todos_deleted / processed_cleared，
+        # 旧代码读 "removed" 导致 toast 永远显示 0 条。
+        if isinstance(result, dict):
+            removed = int(result.get("agent_todos_deleted") or 0)
+            cleared = bool(result.get("processed_cleared"))
+        else:
+            removed, cleared = 0, False
         self.dataResetFinished.emit(removed)
         self.refreshTodos()
-        self.toast.emit(f"已清空 {removed} 条已生成数据")
+        self.toast.emit(
+            f"已清空 {removed} 条已生成数据" if cleared else "清空数据未完成"
+        )
 
     @Slot()
     def dedupeTodos(self) -> None:  # noqa: N802
