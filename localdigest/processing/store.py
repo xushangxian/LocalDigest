@@ -205,12 +205,13 @@ class ProcessingStore:
 
     def shadow_training(self, msg: Message, group_name: str, notices: list[dict],
                         history_titles: list[str] | None = None,
-                        identity: dict | None = None) -> None:
+                        identity: dict | None = None,
+                        source: str = "llm") -> None:
         """记录一次判定的脱敏训练样本（旁路，失败只告警）。"""
         try:
             from localdigest import shadow
             shadow.record_training(self.conn, message_key(msg), msg, group_name,
-                                   notices, history_titles, identity)
+                                   notices, history_titles, identity, source=source)
         except Exception:  # noqa: BLE001
             pass
 

@@ -80,7 +80,8 @@ class Ledger(Protocol):
                        confidence: float | None = None) -> None: ...
     def shadow_training(self, msg: Message, group_name: str, notices: list[dict],
                         history_titles: list[str] | None = None,
-                        identity: dict | None = None) -> None: ...
+                        identity: dict | None = None,
+                        source: str = "llm") -> None: ...
     def close(self) -> None: ...
 
 
@@ -424,6 +425,15 @@ def collect_once(source: MessageSource, ledger: Ledger, judge: Judge,
                                          "record_rule_drop", None)
                     if callable(_rule_drop):
                         _rule_drop()
+                    # P3 样本链路：规则丢弃是确定负样本，必须落库；否则分类器
+                    # 永远学不到「接龙/URL/表情不是待办」。旁路吞异常，不影响判定。
+                    try:
+                        _shadow_training = getattr(ledger, "shadow_training", None)
+                        if callable(_shadow_training):
+                            _shadow_training(msg, gname, [], None,
+                                             identities.get(msg.peer), source="rule")
+                    except Exception:  # noqa: BLE001
+                        pass
                     ledger.mark_analyzed(msg)
                     return
             except Exception:  # noqa: BLE001 —— 规则层异常绝不影响判定链

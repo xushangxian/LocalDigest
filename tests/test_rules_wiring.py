@@ -20,6 +20,7 @@ class FakeSource:
 class FakeLedger:
     def __init__(self):
         self.analyzed = []
+        self.training = []
 
     def record(self, msg, media_signature=""):
         return "new"
@@ -34,7 +35,7 @@ class FakeLedger:
         pass
 
     def shadow_training(self, *a, **k):
-        pass
+        self.training.append((a, k))
 
     def close(self):
         pass
@@ -112,3 +113,12 @@ def test_url_dropped_by_default():
     ledger, judge = _run([_msg(4, "https://example.com/x")], {})
     assert judge.calls == []
     assert judge.backend.usage["rule_drops"] == 1
+
+
+def test_rule_drop_records_negative_sample():
+    """P3 样本链路：规则丢弃落负样本（空 notices），并标 source=rule。"""
+    ledger, _judge = _run([_msg(5, "收到")], {"enabled": True})
+    assert len(ledger.training) == 1
+    args, kwargs = ledger.training[0]
+    assert args[2] == [], "空 notices = 负样本"
+    assert kwargs.get("source") == "rule"
