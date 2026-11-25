@@ -133,6 +133,26 @@ def save_ai_debug_prompt(text: str) -> None:
     update_settings({"ai_debug": {"notice_prompt": text}})
 
 
+# ---------------------------------------------------------------- P1 影子落库
+
+def get_ml_config() -> dict:
+    """影子落库开关与训练样本保留期（默认开启，180 天）。
+
+    - shadow_enabled：是否旁路写 messages / ml_training_data / pipeline_metrics；
+      关闭不影响判定链，只是不再攒数据。
+    - retention_days：训练样本保留天数，限幅 [30, 3650]；到期样本每轮扫描时清理。
+    """
+    env = load_settings().get("ml") or {}
+    try:
+        days = int(env.get("retention_days", 180))
+    except (TypeError, ValueError):
+        days = 180
+    return {
+        "shadow_enabled": bool(env.get("shadow_enabled", True)),
+        "retention_days": max(30, min(3650, days)),
+    }
+
+
 # ---------------------------------------------------------------- 推送
 
 def get_push_config() -> dict:

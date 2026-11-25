@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 import sqlite3
+import time
 from dataclasses import asdict, dataclass, field
 from typing import Callable, Iterable, Protocol
 
@@ -53,6 +54,12 @@ class Ledger(Protocol):
     def record(self, msg: Message, media_signature: str = ""): ...
     def mark_analyzed(self, msg: Message) -> None: ...
     def record_scan(self, last_msg_id: int, total: int, pending: int) -> None: ...
+    # P1 影子落库：可选方法，用 getattr 探测，Fake / 老实现不接也不影响判定链
+    def shadow_extract(self, msg: Message, status: str,
+                       confidence: float | None = None) -> None: ...
+    def shadow_training(self, msg: Message, group_name: str, notices: list[dict],
+                        history_titles: list[str] | None = None,
+                        identity: dict | None = None) -> None: ...
     def close(self) -> None: ...
 
 
@@ -143,6 +150,30 @@ def collect_once(source: MessageSource, ledger: Ledger, judge: Judge,
     media_sig = _media_signature(media_config)
 
     result = CollectResult()
+    _t0 = time.monotonic()
+    _usage: dict = {}
+
+    def _shadow_finish() -> None:
+        """P1 旁路：写本轮聚合指标 + 清理过期训练样本。绝不抛异常。"""
+        try:
+            from localdigest import shadow
+            from localdigest.settings import get_ml_config
+            if not get_ml_config()["shadow_enabled"]:
+                return
+            # 从 Judge 持有的 backend 读 _UsageRecorder 的用量
+            backend = getattr(judge, "backend", None)
+            if backend is not None:
+                _usage.update(getattr(backend, "usage", {}) or {})
+            shadow.record_metric(
+                todo_repo.connection(),
+                duration_ms=int((time.monotonic() - _t0) * 1000),
+                found=result.found, processed=result.new, failed=result.failed,
+                created=result.created, pending_approval=result.pending_approval,
+                skipped_dedup=result.skipped_dedup, usage=_usage,
+            )
+            shadow.purge_expired(todo_repo.connection())
+        except Exception:  # noqa: BLE001 —— 影子表失败不影响任何判定/推送
+            pass
 
     def _push() -> None:
         if push is None:
@@ -165,6 +196,7 @@ def collect_once(source: MessageSource, ledger: Ledger, judge: Judge,
             warn("监听范围为空，未扫描（请先在设置里勾选会话）")
             result.monitor_none = True
         _push()  # 即使不扫描也要跑一轮到期推送（与旧行为一致）
+        _shadow_finish()
         return result
 
     # 阶段二.5：每会话独立时间段的过滤判定。未配置该会话时回退全局 min_time。
@@ -227,6 +259,7 @@ def collect_once(source: MessageSource, ledger: Ledger, judge: Judge,
                             cluster_correction: bool = False,
                             account: str | None = None) -> None:
             """判定（可传外部批量结果）+ 写库 + 标记 + 计数。失败走指数退避。"""
+            titles: list[str] | None = None  # 影子样本用；批量模式下无标题上下文
             try:
                 if notices is None:
                     titles = _titles_for(msg, gname, account or get_account())
@@ -283,6 +316,15 @@ def collect_once(source: MessageSource, ledger: Ledger, judge: Judge,
                 # 名单图确认没我 → 清空其自身通知，不建审批；名单结论仍随 extra_analysis 留痕。
                 if name_not_mine:
                     notices = []
+                # P1 影子落库：记录本次判定的脱敏窗口 + 输出（含非通知负样本）。
+                # 严格旁路：getattr 探测 + 内部吞异常，Fake Judge/Ledger 与判定链均不受影响。
+                try:
+                    shadow_training = getattr(ledger, "shadow_training", None)
+                    if callable(shadow_training):
+                        ident = identities.get(msg.peer)
+                        shadow_training(msg, gname, notices, titles, ident)
+                except Exception:  # noqa: BLE001 —— 影子表失败不影响判定
+                    pass
                 outcomes = apply_notices(conn, msg, notices, gname, auto_approve,
                                          extra_analysis=name_extra or None)
                 # 名单命中我 → 派生一条「活动日待办」审批（due_at=报名时的活动举办日）。
@@ -318,6 +360,8 @@ def collect_once(source: MessageSource, ledger: Ledger, judge: Judge,
                     log(f"[富化 msg#{msg.msg_id}] 送入判定的文本已富化：{msg.text[:200]}")
             return msg
 
+        _MEDIA_PLACEHOLDERS = ("[图片]", "[语音]", "[文件]", "[视频]", "[非文本]")
+
         def handler(msg: Message, account: str) -> None:
             gname = names.get(msg.peer, msg.peer)
             # 修复 A：已进入审批流程的消息不再重新判定（连富化/LLM 都省）。
@@ -325,7 +369,19 @@ def collect_once(source: MessageSource, ledger: Ledger, judge: Judge,
                 ledger.mark_analyzed(msg)
                 log(f"[跳过重判 msg#{msg.msg_id}] 已在审批流程，保留原审批项不重复判定")
                 return
+            had_media = bool(getattr(msg, "media_kind", ""))
             msg = _enrich(msg)
+            # P1 影子落库：回填富化结果状态（旁路，getattr 探测，失败不影响判定）
+            if had_media:
+                try:
+                    shadow_extract = getattr(ledger, "shadow_extract", None)
+                    if callable(shadow_extract):
+                        text = (msg.text or "").strip()
+                        status = ("skipped" if text.startswith(_MEDIA_PLACEHOLDERS)
+                                  else "done")
+                        shadow_extract(msg, status)
+                except Exception:  # noqa: BLE001
+                    pass
             if batch_enabled:
                 pending.append((msg, gname, account))
             else:
@@ -483,4 +539,5 @@ def collect_once(source: MessageSource, ledger: Ledger, judge: Judge,
             todo_repo.close()
 
     _push()
+    _shadow_finish()
     return result

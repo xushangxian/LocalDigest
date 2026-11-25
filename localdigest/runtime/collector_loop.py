@@ -185,6 +185,9 @@ def ensure_todo_schema(data_dir: str | Path | None = None) -> None:
     conn = sqlite3.connect(Path(data_dir or config.data_dir) / "digest.sqlite3")
     try:
         ensure_schema_sync(conn)
+        # P1 影子表：老库自动补齐，失败只告警不影响采集
+        from localdigest import shadow
+        shadow.ensure_schema(conn)
     finally:
         conn.close()
 

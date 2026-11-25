@@ -21,7 +21,7 @@ def empty_usage() -> dict:
     此时保持 False，界面显示「该后端未返回用量」而不是假的 0。
     """
     return {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0,
-            "calls": 0, "reported": False}
+            "calls": 0, "reported": False, "rule_drops": 0}
 
 
 class _UsageRecorder:
@@ -32,6 +32,10 @@ class _UsageRecorder:
 
     def reset_usage(self) -> None:
         self.usage = empty_usage()
+
+    def record_rule_drop(self) -> None:
+        """规则前置拦截一条（未调模型）。供 pipeline_metrics 统计规则省下的调用。"""
+        self.usage["rule_drops"] = int(self.usage.get("rule_drops", 0)) + 1
 
     def _record_usage(self, prompt_tokens=None, completion_tokens=None) -> None:
         u = self.usage

@@ -181,6 +181,18 @@ async def init_db() -> None:
     await _conn.executescript(SCHEMA)
     await _apply_migrations()
     await _conn.commit()
+    # P1 影子表：老库自动补齐。aiosqlite 须 await，不能复用同步的 shadow.ensure_schema
+    try:
+        from localdigest import shadow
+        await _conn.executescript(shadow.SCHEMA)
+        for _stmt in shadow.MIGRATIONS:
+            try:
+                await _conn.execute(_stmt)
+            except Exception:  # noqa: BLE001 —— 列已存在
+                pass
+        await _conn.commit()
+    except Exception:  # noqa: BLE001 —— 影子表失败不影响主库可用
+        pass
 
 
 async def _apply_migrations() -> None:

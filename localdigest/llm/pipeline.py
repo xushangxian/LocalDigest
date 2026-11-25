@@ -263,6 +263,10 @@ def _analyze_once(backend: LLMBackend, msg: Message, group_name: str,
     # 「1」「收到」「OK」这类接龙：直接判非通知，不调模型
     if is_ack_only(msg.text):
         runlog.log(f"AI 跳过 [{group_name}]：接龙/应答消息（{msg.text[:20]}）")
+        # P1 指标：统计规则前置拦截数（旁路，Fake 后端无此方法时跳过）
+        _rule_drop = getattr(backend, "record_rule_drop", None)
+        if callable(_rule_drop):
+            _rule_drop()
         return []
 
     ctx = prompts.build_context([_msg_ctx(msg)])

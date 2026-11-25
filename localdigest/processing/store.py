@@ -119,7 +119,24 @@ class ProcessingStore:
         return get_account()
 
     def record(self, msg: Message, media_signature: str = "") -> str:
-        """记录一条消息，返回 ``new`` / ``changed`` / ``pending`` / ``unchanged``。
+        """记录一条消息并返回四态；旁路写 messages 影子表（失败不影响判定）。
+
+        影子写入刻意放在判定逻辑之外：``_record_state`` 是原样的 P0 实现，
+        本方法只在其返回值上追加一次旁路落库。
+        """
+        state = self._record_state(msg, media_signature)
+        self._shadow_record(msg, state)
+        return state
+
+    def _shadow_record(self, msg: Message, state: str) -> None:
+        try:
+            from localdigest import shadow
+            shadow.record_message(self.conn, message_key(msg), msg, state)
+        except Exception:  # noqa: BLE001 —— 影子表失败不影响判定链
+            pass
+
+    def _record_state(self, msg: Message, media_signature: str = "") -> str:
+        """原样保留的判重逻辑（P0 行为），返回 ``new``/``changed``/``pending``/``unchanged``。
 
         - ``new``      ：首次见到，插入台账，state=pending
         - ``changed``  ：正文变了，或媒体富化能力指纹变了 → 重置 state=pending
@@ -176,6 +193,26 @@ class ProcessingStore:
             return "pending"
 
         return "unchanged"
+
+    def shadow_extract(self, msg: Message, status: str,
+                       confidence: float | None = None) -> None:
+        """富化后回填 messages 的 extract_*（旁路，失败只告警）。"""
+        try:
+            from localdigest import shadow
+            shadow.record_extract(self.conn, message_key(msg), msg, status, confidence)
+        except Exception:  # noqa: BLE001
+            pass
+
+    def shadow_training(self, msg: Message, group_name: str, notices: list[dict],
+                        history_titles: list[str] | None = None,
+                        identity: dict | None = None) -> None:
+        """记录一次判定的脱敏训练样本（旁路，失败只告警）。"""
+        try:
+            from localdigest import shadow
+            shadow.record_training(self.conn, message_key(msg), msg, group_name,
+                                   notices, history_titles, identity)
+        except Exception:  # noqa: BLE001
+            pass
 
     def mark_analyzed(self, msg: Message) -> None:
         key = message_key(msg)

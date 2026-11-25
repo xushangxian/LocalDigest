@@ -91,6 +91,18 @@ class ProcessingLedger:
         """
         self._store.mark_failed(msg, base_delay=base_delay, max_delay=max_delay)
 
+    # ---- P1 影子落库：转发到 ProcessingStore 的旁路方法，失败内部已吞 ----
+
+    def shadow_extract(self, msg: Message, status: str,
+                       confidence: float | None = None) -> None:
+        self._store.shadow_extract(msg, status, confidence)
+
+    def shadow_training(self, msg: Message, group_name: str, notices: list[dict],
+                        history_titles: list[str] | None = None,
+                        identity: dict | None = None) -> None:
+        self._store.shadow_training(msg, group_name, notices,
+                                    history_titles, identity)
+
     def record_scan(self, last_msg_id: int, total: int, pending: int) -> None:
         self._store.record_scan(last_msg_id, total, pending)
 
