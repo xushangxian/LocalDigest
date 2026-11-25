@@ -310,7 +310,10 @@ def _analyze_once(backend: LLMBackend, msg: Message, group_name: str,
     from localdigest import runlog
     from localdigest.llm.fallback import is_ack_only, should_drop_short_result
 
-    # 「1」「收到」「OK」这类接龙：直接判非通知，不调模型
+    # 「1」「收到」「OK」这类接龙：直接判非通知，不调模型。
+    # P2：规则层已前置到 collect.handler，开启时 ack 消息在那里就被拦、到不了这里；
+    # 本门保留作为「规则层关闭时回到 P0 行为」的对照基线，且 is_ack_only 现在
+    # re-export 自 llm.rules，与规则层共用同一实现，不会定义漂移。
     if is_ack_only(msg.text):
         runlog.log(f"AI 跳过 [{group_name}]：接龙/应答消息（{msg.text[:20]}）")
         # P1 指标：统计规则前置拦截数（旁路，Fake 后端无此方法时跳过）

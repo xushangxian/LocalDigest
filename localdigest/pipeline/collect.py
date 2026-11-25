@@ -150,8 +150,12 @@ def collect_once(source: MessageSource, ledger: Ledger, judge: Judge,
                  on_warn: Callable[[str], None] | None = None,
                  on_error: Callable[[str], None] | None = None,
                  batch_enabled: bool = False,
-                 cluster_window: int = 300) -> CollectResult:
+                 cluster_window: int = 300,
+                 rules_config: dict | None = None) -> CollectResult:
     """执行一轮采集。单条失败只记入 ``failed``，不中断整轮。
+
+    ``rules_config``：P2 规则层配置（``settings.get_rules_config()``）；None 时
+    内部读取。传 ``{"enabled": False}`` 可关闭规则层做 P0 行为对照。
 
     ``now`` 预留给调用方传入同一轮的时间基准（推送/相对时间）；
     ``only_peers=None`` 表示不限范围，空集表示不扫描。
@@ -166,6 +170,14 @@ def collect_once(source: MessageSource, ledger: Ledger, judge: Judge,
     log = on_log or (lambda _m: None)
     warn = on_warn or (lambda _m: None)
     error = on_error or (lambda _m: None)
+
+    # P2-B：规则层配置（None 时读 settings；显式传 {} / {"enabled":False} 做对照）
+    if rules_config is None:
+        try:
+            from localdigest.settings import get_rules_config
+            rules_config = get_rules_config()
+        except Exception:  # noqa: BLE001 —— 配置读不到则按默认全开
+            rules_config = {}
 
     # 富化能力指纹：开关/模型变化时让媒体消息重新走富化 + 判定（见 _media_signature）
     media_sig = _media_signature(media_config)
@@ -396,6 +408,26 @@ def collect_once(source: MessageSource, ledger: Ledger, judge: Judge,
                     log(f"[跳过重判 msg#{msg.msg_id}] 已在审批流程，保留原审批项不重复判定")
                 ledger.mark_analyzed(msg)
                 return
+
+            # P2-B：规则层前置——在富化(昂贵)与 LLM 之前拦截确定非通知的消息。
+            # 命中 drop：写 runlog + record_rule_drop 计数 + mark_analyzed（避免下轮重扫），
+            # 不进富化/判定。总开关关闭（rules_config.enabled=False）时 evaluate 恒不丢，
+            # 行为回到 P0（pipeline 内的 is_ack_only 对照门仍在）。
+            try:
+                from localdigest.llm.rules import evaluate as _rule_evaluate
+                _decision = _rule_evaluate(msg.text or "", rules_config)
+                if _decision.drop:
+                    log(f"[规则丢弃 msg#{msg.msg_id}] {_decision.rule}（{_decision.reason}）："
+                        f"{(msg.text or '')[:40]}")
+                    _rule_drop = getattr(getattr(judge, "backend", None),
+                                         "record_rule_drop", None)
+                    if callable(_rule_drop):
+                        _rule_drop()
+                    ledger.mark_analyzed(msg)
+                    return
+            except Exception:  # noqa: BLE001 —— 规则层异常绝不影响判定链
+                pass
+
             had_media = bool(getattr(msg, "media_kind", ""))
             msg, _enrich_status = _enrich(msg)
             # P1 影子落库：回填富化结果状态（旁路，getattr 探测，失败不影响判定）
