@@ -138,6 +138,24 @@ def save_ai_debug_prompt(text: str) -> None:
     update_settings({"ai_debug": {"notice_prompt": text}})
 
 
+# ---------------------------------------------------------------- P2 规则层
+
+def get_rules_config() -> dict:
+    """前置规则层开关（settings.json 的 ``rules`` 分组）。
+
+    - ``enabled``：总开关，默认 True；设 False 时规则层不丢弃任何消息，
+      判定链回到 P0 行为（pipeline 内的 is_ack_only 对照门仍在），用于对照测试。
+    - ``rules``：每条规则可单独开关，缺省 True。可用名见 llm.rules.RULE_NAMES：
+      ack / non_text / empty / url_only / emoji_only / too_short。
+    """
+    env = load_settings().get("rules") or {}
+    switches = env.get("rules") or {}
+    return {
+        "enabled": bool(env.get("enabled", True)),
+        "rules": {k: bool(v) for k, v in switches.items()},
+    }
+
+
 # ---------------------------------------------------------------- P1 影子落库
 
 def get_ml_config() -> dict:

@@ -6,6 +6,9 @@
 
 目的是避免 `qwen2.5:7b` 这类小模型在复杂 prompt 下偶发返回 [] 或空串，
 导致「改成 4月9日开会」这种显然的通知被漏掉。宁可偶尔多一条，也不漏。
+
+P2：判定规则已**迁移**到 :mod:`localdigest.llm.rules`（独立可开关规则层），
+本模块 re-export 保持旧调用方兼容；这里只保留「LLM 空结果后的兜底提取」。
 """
 
 from __future__ import annotations
@@ -13,115 +16,14 @@ from __future__ import annotations
 import re
 from datetime import date, datetime, timedelta
 
-EVENT_WORDS = (
-    "会议", "例会", "开会", "培训", "讲座", "考试", "测验", "活动", "作业",
-    "报告", "论文", "材料", "提交", "报名", "缴费", "截止", "班会", "团建",
-    "比赛", "志愿", "地点", "调整", "改为", "延期", "提前", "取消",
-    "评教", "评优", "评奖", "测评", "登录", "领取", "安排",
+# P2 re-export：规则判定与共享词表的唯一真身在 llm.rules，这里转发保持兼容。
+from localdigest.llm.rules import (  # noqa: F401
+    ACK_RE, ANNOUNCE_WORDS, CHANGE_RE, DATE_RE, EVENT_WORDS, REL_RE, TIME_RE,
+    is_ack_only, key_sentences, looks_notifiable, should_drop_short_result,
 )
-ANNOUNCE_WORDS = ("通知", "公告", "请相互转告", "请各位", "请大家", "务必", "安排", "地点", "领取")
-DATE_RE = re.compile(r"(\d{1,2})\s*[月/]\s*(\d{1,2})\s*[日号]?")
-REL_RE = re.compile(r"今天|明天|后天|大后天|本周[一二三四五六日天]|下周[一二三四五六日天]|下个月")
+
 _CN_DIGITS = {"零": 0, "一": 1, "二": 2, "两": 2, "三": 3, "四": 4,
               "五": 5, "六": 6, "七": 7, "八": 8, "九": 9}
-TIME_RE = re.compile(
-    r"(上午|早上|中午|下午|晚上|傍晚)?\s*"
-    r"(\d{1,2}|[零一二两三四五六七八九十]{1,3})\s*[:：点时]\s*(\d{1,2})?")
-CHANGE_RE = re.compile(r"调整为|改为|改到|延期到|推迟到|提前到|变更到")
-
-
-# 接龙/响应用语：这些本身就是「不是通知」的典型，模型常把它们幻想成通知
-# P0-9：补「明白了/收到啦/好的嘞」等常见应答口语；单字「好」「对」不再一票否决。
-ACK_RE = re.compile(
-    r"^(收到|收到啦|收到咯|好的?|好嘞|好哒|了解|知道了|明白|明白了|已阅|"
-    r"ok|OK|Ok|谢谢|感谢|1|2|\+1|收到谢谢|收到收到)[!！。.~～\s]*$")
-
-# 纯数字/纯符号/纯接龙序号——不含任何中日韩文字或拉丁字母时才算「纯接龙」。
-_NON_TEXT_RE = re.compile(r"^[\d\+\-\*\.\,\!\?\!\~\?\s/\\|·、,，。!！?？~～:：;；()（）]+$")
-
-
-def is_ack_only(text: str) -> bool:
-    """纯应答/接龙消息（「1」「收到」「OK」等）。
-
-    P0-9：取消旧实现 ``len<=2`` 一票否决——那会把「对」「嗯」「好」这类
-    单字有效内容误杀。现在只有三类才判接龙：空串、纯数字/符号、ACK 正则命中。
-    """
-    t = " ".join((text or "").split())
-    if not t:
-        return True
-    # 纯数字/符号且不含任何文字（含单字「1」「12」「+1」「...」）
-    if not re.search(r"[\u4e00-\u9fffA-Za-z]", t) and _NON_TEXT_RE.match(t):
-        return True
-    return bool(ACK_RE.match(t))
-
-
-def should_drop_short_result(text: str) -> bool:
-    """P0-8：判定 LLM 已抽取结果的短原文是否应被"过短"规则丢弃。
-
-    旧逻辑（pipeline.py 内联）白名单只有 5 个词，「周六开会」「周四培训」
-    这类真实短通知被误杀。改为复用 EVENT_WORDS 全量事项词白名单：
-    只要短文本命中任一事项词或有相对/绝对时间词，就保留抽取结果。
-
-    注意：此函数只用于**后置**校验 LLM 抽取结果，不负责前置拦截；
-    前置拦截接龙由 is_ack_only 承担，P2 会把过短过滤真正前移到规则层。
-    """
-    t = (text or "").strip()
-    if not t:
-        return True
-    if len(t) > 4:
-        return False
-    # 命中任一事项词（会议/开会/培训/考试/报名/缴费/截止…）→ 真通知，保留
-    if any(w in t for w in EVENT_WORDS):
-        return False
-    # 有明确时间表达（明天/周五/3点/9月1日）也可能是真通知，保留
-    if DATE_RE.search(t) or REL_RE.search(t) or TIME_RE.search(t):
-        return False
-    return True
-
-
-def key_sentences(text: str, limit: int = 500) -> str:
-    """P0-15：从超长文本里截取含时间/事项词的关键句，供兜底规则判断。
-
-    旧实现 ``len(text) > 500 → False`` 会把长通知（缴费/答辩等常超 500 字）
-    整条漏掉。按句切分后只保留「有时间词或有事项词」的句子，拼到 limit 字以内；
-    若无命中则退回原文前 limit 字（保持旧行为的部分可读性）。
-    """
-    text = (text or "").strip()
-    if len(text) <= limit:
-        return text
-    parts = re.split(r"(?<=[。！？!?；;\n])", text)
-    picked: list[str] = []
-    total = 0
-    for p in parts:
-        p = p.strip()
-        if not p:
-            continue
-        useful = (DATE_RE.search(p) or REL_RE.search(p) or TIME_RE.search(p)
-                  or any(w in p for w in EVENT_WORDS))
-        if not useful:
-            continue
-        if total + len(p) > limit:
-            break
-        picked.append(p)
-        total += len(p)
-    return "".join(picked) if picked else text[:limit]
-
-
-def looks_notifiable(text: str) -> bool:
-    raw = (text or "").strip()
-    if not raw:
-        return False
-    # P0-15：长通知不再直接丢弃，先取关键句再判断
-    text = key_sentences(raw)
-    if is_ack_only(raw):
-        return False
-    has_time = bool(DATE_RE.search(text) or REL_RE.search(text)
-                    or re.search(r"\d{1,2}\s*[:：]\s*\d{2}", text))
-    has_event = any(w in text for w in EVENT_WORDS)
-    if has_time and has_event:
-        return True
-    # 没有时间、但有明确的通知/公告措辞与事项词 → 也是通知（占位 / 纯告知型）
-    return has_event and any(w in text for w in ANNOUNCE_WORDS) and len(text) >= 12
 
 
 def _send_dt(when: datetime | None) -> datetime:
