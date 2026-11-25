@@ -18,6 +18,7 @@ Item {
 
     readonly property bool filtersActive: (root.bridge && root.bridge.approvalSearch !== "")
                                            || (root.bridge && root.bridge.approvalCategory !== "")
+                                           || (root.bridge && root.bridge.showLowRelevance)
 
     Timer {
         interval: 8000
@@ -91,6 +92,16 @@ Item {
                     selected: categoryButton.isSelected
                     onClicked: if (root.bridge) root.bridge.applyApprovalsCategory(modelData.key)
                 }
+            }
+
+            // P0-13：低相关项默认过滤；点此切换显示（仅影响展示，不改审批状态）
+            // 显示 LLM 判定为「与我无关/建议忽略」的审批项（默认隐藏）。
+            AppButton {
+                text: root.bridge && root.bridge.showLowRelevance ? "低相关✓" : "低相关"
+                variant: "ghost"
+                selected: root.bridge && root.bridge.showLowRelevance
+                onClicked: if (root.bridge)
+                               root.bridge.setShowLowRelevance(!root.bridge.showLowRelevance)
             }
 
             Item { Layout.fillWidth: true }
@@ -265,6 +276,8 @@ Item {
     function clearFilters() {
         if (!root.bridge) return
         root.bridge.applyApprovalsCategory("")
+        if (root.bridge.showLowRelevance)
+            root.bridge.setShowLowRelevance(false)
         searchBox.text = ""
         root.bridge.applyApprovalsSearch("")
     }

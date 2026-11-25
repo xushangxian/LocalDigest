@@ -85,13 +85,16 @@ CREATE TABLE IF NOT EXISTS pipeline_metrics (
     failed           INTEGER DEFAULT 0,
     created          INTEGER DEFAULT 0,
     pending_approval INTEGER DEFAULT 0,
-    skipped_dedup    INTEGER DEFAULT 0
+    skipped_dedup    INTEGER DEFAULT 0,
+    truncated        INTEGER DEFAULT 0   -- P0-14：本轮通知数截断丢弃的条数
 );
 CREATE INDEX IF NOT EXISTS idx_pipeline_metrics_time ON pipeline_metrics(round_at);
 """
 
 # 老库若已有同名表但缺列，追加迁移（不删不改名）
-MIGRATIONS: tuple[str, ...] = ()
+MIGRATIONS: tuple[str, ...] = (
+    "ALTER TABLE pipeline_metrics ADD COLUMN truncated INTEGER DEFAULT 0",
+)
 
 DEFAULT_RETENTION_DAYS = 180
 
@@ -342,8 +345,12 @@ def record_training(conn: sqlite3.Connection, key: str, msg,
 def record_metric(conn: sqlite3.Connection, *, duration_ms: int,
                   found: int, processed: int, failed: int,
                   created: int, pending_approval: int, skipped_dedup: int,
-                  usage: dict | None = None) -> None:
-    """写一行本轮聚合指标。``usage`` 来自 backend.usage（_UsageRecorder）。"""
+                  usage: dict | None = None, truncated: int = 0) -> None:
+    """写一行本轮聚合指标。``usage`` 来自 backend.usage（_UsageRecorder）。
+
+    ``truncated`` 为 P0-14 截断丢弃条数（llm_output + todo_ops），便于对账
+    「14 事项消息只建了 12 条」这类问题。
+    """
     try:
         u = dict(usage or {})
         acct = ""
@@ -352,17 +359,27 @@ def record_metric(conn: sqlite3.Connection, *, duration_ms: int,
             acct = get_account()
         except Exception:  # noqa: BLE001
             pass
-        conn.execute(
+        # P0-14：老库可能尚未补 truncated 列 → 探测后决定写不写，绝不因新列报错。
+        cols = {r[1] for r in conn.execute("PRAGMA table_info(pipeline_metrics)")}
+        has_trunc = "truncated" in cols
+        sql = (
             "INSERT INTO pipeline_metrics(round_at, account, duration_ms, found, processed, "
             "llm_calls, prompt_tokens, completion_tokens, total_tokens, usage_reported, "
-            "rule_drops, failed, created, pending_approval, skipped_dedup) "
-            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-            (_iso(), acct, int(duration_ms), int(found), int(processed),
-             int(u.get("calls", 0)), int(u.get("prompt_tokens", 0)),
-             int(u.get("completion_tokens", 0)), int(u.get("total_tokens", 0)),
-             1 if u.get("reported") else 0, int(u.get("rule_drops", 0)),
-             int(failed), int(created), int(pending_approval), int(skipped_dedup)),
+            "rule_drops, failed, created, pending_approval, skipped_dedup"
+            + (", truncated" if has_trunc else "") + ") VALUES ("
+            + ("?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?" if has_trunc else "?,?,?,?,?,?,?,?,?,?,?,?,?,?,?")
+            + ")"
         )
+        params = [
+            _iso(), acct, int(duration_ms), int(found), int(processed),
+            int(u.get("calls", 0)), int(u.get("prompt_tokens", 0)),
+            int(u.get("completion_tokens", 0)), int(u.get("total_tokens", 0)),
+            1 if u.get("reported") else 0, int(u.get("rule_drops", 0)),
+            int(failed), int(created), int(pending_approval), int(skipped_dedup),
+        ]
+        if has_trunc:
+            params.append(int(truncated))
+        conn.execute(sql, params)
         conn.commit()
     except Exception as e:  # noqa: BLE001
         _warn(f"record_metric 失败：{type(e).__name__}: {e}")

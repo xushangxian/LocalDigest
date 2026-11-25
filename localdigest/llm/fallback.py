@@ -79,11 +79,41 @@ def should_drop_short_result(text: str) -> bool:
     return True
 
 
-def looks_notifiable(text: str) -> bool:
+def key_sentences(text: str, limit: int = 500) -> str:
+    """P0-15：从超长文本里截取含时间/事项词的关键句，供兜底规则判断。
+
+    旧实现 ``len(text) > 500 → False`` 会把长通知（缴费/答辩等常超 500 字）
+    整条漏掉。按句切分后只保留「有时间词或有事项词」的句子，拼到 limit 字以内；
+    若无命中则退回原文前 limit 字（保持旧行为的部分可读性）。
+    """
     text = (text or "").strip()
-    if not text or len(text) > 500:
+    if len(text) <= limit:
+        return text
+    parts = re.split(r"(?<=[。！？!?；;\n])", text)
+    picked: list[str] = []
+    total = 0
+    for p in parts:
+        p = p.strip()
+        if not p:
+            continue
+        useful = (DATE_RE.search(p) or REL_RE.search(p) or TIME_RE.search(p)
+                  or any(w in p for w in EVENT_WORDS))
+        if not useful:
+            continue
+        if total + len(p) > limit:
+            break
+        picked.append(p)
+        total += len(p)
+    return "".join(picked) if picked else text[:limit]
+
+
+def looks_notifiable(text: str) -> bool:
+    raw = (text or "").strip()
+    if not raw:
         return False
-    if is_ack_only(text):
+    # P0-15：长通知不再直接丢弃，先取关键句再判断
+    text = key_sentences(raw)
+    if is_ack_only(raw):
         return False
     has_time = bool(DATE_RE.search(text) or REL_RE.search(text)
                     or re.search(r"\d{1,2}\s*[:：]\s*\d{2}", text))
@@ -209,10 +239,28 @@ def _category(text: str) -> str:
     return "other"
 
 
-def rule_based_notice(text: str, when: datetime | None = None) -> list[dict]:
-    """保守规则兜底；不像通知返回 []。"""
+def rule_based_notice(text: str, when: datetime | None = None,
+                      my_names: tuple[str, ...] | None = None) -> list[dict]:
+    """保守规则兜底；不像通知返回 []。
+
+    P0-15：
+      - 超长通知先取关键句（见 key_sentences）再解析；
+      - 多条日期时取离发送日最近的一个并标低置信（time_confidence=0.5），
+        提示上层「日期可能有歧义需核对」；
+      - ``my_names`` 为我的身份别名：原文明确 @/点名我时，通知门槛放宽
+        （有点名 + 事项词即可，不强求时间词）。
+    """
     text = (text or "").strip()
-    if not looks_notifiable(text):
+    raw = text
+    text = key_sentences(text)
+    # 点名本人判断：@ 或直接出现我的名字 → 视为与我有关的通知候选
+    mentioned_me = False
+    for n in (my_names or ()):
+        n = str(n).strip()
+        if n and n in raw:
+            mentioned_me = True
+            break
+    if not looks_notifiable(text) and not (mentioned_me and any(w in text for w in EVENT_WORDS)):
         return []
     send = _send_dt(when)
     picked = _pick_date(text, send)
@@ -248,10 +296,17 @@ def rule_based_notice(text: str, when: datetime | None = None) -> list[dict]:
     note = re.sub(r"\s+", " ", text).strip()[:300]
     if cancelled:
         note = "已取消；" + note
-    return [{
+    # P0-15：多日期（≥2 个不同的月日）且非改期 → 日期有歧义，标低置信供上层核对。
+    distinct_dates = {(int(m.group(1)), int(m.group(2))) for m in dm}
+    ambiguous = len(distinct_dates) >= 2 and not CHANGE_RE.search(text)
+    result = [{
         "category": cat,
         "importance": imp,
         "title": _title(text),
         "due_at": due,
         "note": note,
     }]
+    if ambiguous:
+        result[0]["time_confidence"] = 0.5
+        result[0]["time_reason"] = "原文含多个日期且无改期词，规则取其一，需人工核对"
+    return result
