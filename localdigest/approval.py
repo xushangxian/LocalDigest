@@ -65,6 +65,30 @@ def pending_queue(limit: int = 200) -> list[dict]:
         conn.close()
 
 
+def needs_review_queue(limit: int = 200) -> list[dict]:
+    """P0-6：变更待人工恢复列表。
+
+    这些是「用户曾拒绝/屏蔽、对方改了正文」的通知，不自动重建审批，
+    由用户在此决定是否恢复。result='needs_review' 不在审批态集合，
+    不会被扫描循环当成待审批项反复处理。
+    """
+    config.ensure_dirs()
+    conn = sqlite3.connect(Path(config.data_dir) / "digest.sqlite3")
+    conn.row_factory = sqlite3.Row
+    try:
+        clause, params = _account_clause(conn)
+        rows = conn.execute(
+            "SELECT * FROM analysis_log WHERE result='needs_review'" + clause +
+            " ORDER BY analyzed_at DESC LIMIT ?",
+            (*params, limit),
+        ).fetchall()
+        return [dict(r) for r in rows]
+    except sqlite3.OperationalError:
+        return []
+    finally:
+        conn.close()
+
+
 def pending_count() -> int:
     """待审批数量（供导航未读角标）。轻量查询，不怕表没建。"""
     config.ensure_dirs()

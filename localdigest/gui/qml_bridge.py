@@ -568,7 +568,7 @@ def build_approval_record(item: dict) -> dict:
         "importance_text": fmt.IMPORTANCE_NAMES.get(
             str(item.get("importance") or "mid"), "中"),
         "when": str(item.get("analyzed_at") or ""),
-        # 真实 result 值；队列里只会出现 pending_approval。
+        # 真实 result 值：pending_approval 或（P0-6）needs_review 变更待恢复。
         "status": str(item.get("result") or "pending_approval"),
         **_identity_display(item),
         **_name_list_display(item),
@@ -1703,7 +1703,13 @@ class Backend(QObject):
     # ---------------------------------------------------------- 审批
     @Slot()
     def refreshApprovals(self) -> None:  # noqa: N802
-        items = self._facade.pending_approvals(limit=200)
+        items = list(self._facade.pending_approvals(limit=200) or [])
+        # P0-6：并入「变更待人工恢复」（曾拒绝/屏蔽且正文被改）。
+        # 这些行 status=needs_review，用户批准即人工恢复审批；不自动重建。
+        try:
+            items += list(self._facade.needs_review_queue(limit=200) or [])
+        except Exception:  # noqa: BLE001 —— 老 facade 无此方法时按原行为
+            pass
         if self._approval_category:
             def _cat(it: dict) -> str:
                 raw = str(it.get("category") or "other")

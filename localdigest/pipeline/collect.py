@@ -238,7 +238,8 @@ def collect_once(source: MessageSource, ledger: Ledger, judge: Judge,
     set_account(qq_account)          # 台账/待办连接在 record() 时即绑定账号
     conn = todo_repo.connection()
     try:
-        from localdigest.llm.pipeline import has_approval_record
+        from localdigest.llm.pipeline import (approval_gate, has_approval_record,
+                                              mark_needs_review)
 
         # 批量模式收集器：(msg, gname, account)。逐条模式不使用。
         pending: list[tuple[Message, str, str]] = []
@@ -364,10 +365,21 @@ def collect_once(source: MessageSource, ledger: Ledger, judge: Judge,
 
         def handler(msg: Message, account: str) -> None:
             gname = names.get(msg.peer, msg.peer)
-            # 修复 A：已进入审批流程的消息不再重新判定（连富化/LLM 都省）。
-            if has_approval_record(conn, msg):
+            # 修复 A + P0-6：审批态短路；rejected/blocked 且正文变化只写提示不自动恢复。
+            try:
+                _gate = approval_gate(conn, msg)
+            except Exception:  # noqa: BLE001 —— gate 失败退回原保守短路
+                _gate = "skip" if has_approval_record(conn, msg) else "pass"
+            if _gate in ("skip", "needs_review"):
+                if _gate == "needs_review":
+                    try:
+                        mark_needs_review(conn, msg)
+                        log(f"[变更待恢复 msg#{msg.msg_id}] 曾被拒绝/屏蔽且正文已改，已写提示，不自动恢复审批")
+                    except Exception:  # noqa: BLE001
+                        pass
+                else:
+                    log(f"[跳过重判 msg#{msg.msg_id}] 已在审批流程，保留原审批项不重复判定")
                 ledger.mark_analyzed(msg)
-                log(f"[跳过重判 msg#{msg.msg_id}] 已在审批流程，保留原审批项不重复判定")
                 return
             had_media = bool(getattr(msg, "media_kind", ""))
             msg = _enrich(msg)

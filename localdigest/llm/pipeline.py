@@ -843,6 +843,79 @@ def has_approval_record(conn: sqlite3.Connection, msg: Message) -> bool:
     return row is not None
 
 
+# --- P0-6：拒绝/屏蔽后对方改正文 → 仅提示待人工恢复 -------------------------
+_NEEDS_REVIEW_SUFFIX = "#needs_review"
+
+
+def approval_gate(conn: sqlite3.Connection, msg: Message) -> str:
+    """判定 Short-circuit 策略，返回 ``pass`` / ``skip`` / ``needs_review``。
+
+    - ``pass``：无审批记录，正常判定；
+    - ``skip``：approved / pending_approval，或 rejected/blocked 且正文未变；
+    - ``needs_review``：rejected/blocked 但正文已变 —— 用户已表明不要这条，
+      不擅自恢复审批，只写一条提示由人工决定（见 :func:`mark_needs_review`）。
+
+    正文比对用 analysis_log.content（原文），因为子通知的 request_hash 是
+    措辞哈希、改个标点就变，不适合判断「正文是否真的变了」。
+    """
+    base = message_key(msg)
+    rows = conn.execute(
+        "SELECT result, content FROM analysis_log "
+        "WHERE (message_key=? OR message_key LIKE ?) "
+        "AND result IN ('pending_approval','approved','rejected','blocked')",
+        (base, base + "#%"),
+    ).fetchall()
+    if not rows:
+        return "pass"
+    current = (msg.text or "").strip()
+    for row in rows:
+        result = row["result"]
+        if result in ("pending_approval", "approved"):
+            return "skip"  # 已在工作流中，永远短路
+        # rejected / blocked：正文变了才提示恢复，否则尊重用户意图保持短路
+        if result in ("rejected", "blocked"):
+            old = (row["content"] or "").strip()
+            if old and old != current:
+                return "needs_review"
+    return "skip"
+
+
+def mark_needs_review(conn: sqlite3.Connection, msg: Message) -> None:
+    """写一条 ``needs_review`` 提示（独立 key，绝不覆盖原审批行）。
+
+    幂等：同一 key 已存在则不重复写。该记录 result 不在审批态集合里，
+    因此 has_approval_record / approval_gate 都不会把它当成审批。
+    """
+    base = message_key(msg)
+    key = base + _NEEDS_REVIEW_SUFFIX
+    if conn.execute(
+            "SELECT 1 FROM analysis_log WHERE message_key=?", (key,)).fetchone():
+        return
+    # 优先用完整列（含 migration 列），缺列时退回最小列集
+    try:
+        conn.execute(
+            "INSERT INTO analysis_log"
+            "(message_key, account, table_name, peer, group_name, sender, content, "
+            " request_hash, is_notice, title, note, result, analyzed_at) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (key, _account(), msg.table, msg.peer, "",
+             msg.sender_nick or msg.sender_uid or "", msg.text,
+             content_hash(msg), 1, "变更待人工恢复",
+             "用户曾拒绝/屏蔽此通知，对方随后修改了正文。未自动恢复审批，请人工确认。",
+             "needs_review", datetime.now(timezone.utc).isoformat()))
+    except sqlite3.OperationalError:
+        conn.execute(
+            "INSERT INTO analysis_log"
+            "(message_key, account, table_name, peer, group_name, sender, content, "
+            " request_hash, is_notice, title, result, analyzed_at) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+            (key, _account(), msg.table, msg.peer, "",
+             msg.sender_nick or msg.sender_uid or "", msg.text,
+             content_hash(msg), 1, "变更待人工恢复",
+             "needs_review", datetime.now(timezone.utc).isoformat()))
+    conn.commit()
+
+
 def _record_analysis(conn: sqlite3.Connection, msg: Message, group_name: str,
                      analysis: dict, result: str, todo_id: str | None,
                      key: str | None = None, request_hash: str | None = None,
@@ -1158,9 +1231,12 @@ def apply_notices(conn: sqlite3.Connection, msg: Message, notices: list[dict],
     字段（名单核对结果等），仅合并进 ignored 记录，不参与去重/待办。
     """
     # 修复 A（最后一道防线）：已进入审批流程的消息不再覆盖其审批行。
-    # 主入口在 collect/run_pipeline 的 handler 里提前短路（连 LLM 都省）；这里
-    # 兜住任何绕过 handler 直接调用本函数的路径，保证审批状态不被重判改写。
-    if has_approval_record(conn, msg):
+    # P0-6：rejected/blocked 且正文变化 → 只写 needs_review 提示，不擅自恢复。
+    _gate = approval_gate(conn, msg)
+    if _gate == "skip":
+        return []
+    if _gate == "needs_review":
+        mark_needs_review(conn, msg)
         return []
 
     ops = notice_to_todo_ops(msg, notices, group_name)
@@ -1283,8 +1359,13 @@ def run_pipeline(msg_db_path: str | Path,
     try:
         def handler(msg: Message) -> None:
             gname = group_names.get(msg.peer, msg.peer)
-            # 修复 A：已进入审批流程的消息不再重判（与 collect 入口语义一致）
-            if has_approval_record(todo_conn, msg):
+            # 修复 A + P0-6：审批态短路；rejected/blocked 且正文变化只写提示
+            _gate = approval_gate(todo_conn, msg)
+            if _gate == "skip":
+                store.mark_analyzed(msg)
+                return
+            if _gate == "needs_review":
+                mark_needs_review(todo_conn, msg)
                 store.mark_analyzed(msg)
                 return
             b = backend

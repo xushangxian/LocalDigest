@@ -182,6 +182,11 @@ class LocalFacade:
         from localdigest import approval
         return approval.pending_count()
 
+    def needs_review_queue(self, limit=200):
+        """P0-6：变更待人工恢复列表（曾拒绝/屏蔽且正文变化）。"""
+        from localdigest import approval
+        return approval.needs_review_queue(limit=limit)
+
     def approve(self, message_key, title=None):
         from localdigest import approval
         return approval.approve(message_key, title)
