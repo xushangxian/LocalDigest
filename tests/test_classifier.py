@@ -138,12 +138,13 @@ def _msg(mid, text="明天下午3点开会"):
                    text=text, raw=b"")
 
 
-def _run(msgs, classifier_config):
+def _run(msgs, classifier_config, identities=None):
     ledger, judge, repo = FakeLedger(), FakeJudge(), FakeRepo()
     collect_once(
         source=FakeSource(msgs), ledger=ledger, judge=judge, todo_repo=repo,
         now=1000, only_peers={"g1"}, classifier_config=classifier_config,
-        rules_config={"enabled": False}, on_log=lambda _m: None,
+        rules_config={"enabled": False}, identities=identities,
+        on_log=lambda _m: None,
     )
     return ledger, judge
 
@@ -161,6 +162,39 @@ def test_collect_force_all_llm_bypasses_classifier(model_dir):
     ledger, judge = _run(
         [_msg(2)], {"enabled": True, "force_all_llm": True, "drop_below": 0.9})
     assert 2 in judge.calls, "逃生开关开启时一律走 LLM"
+
+
+def test_name_list_message_exempt_from_drop(model_dir):
+    """名单图带身份信号：即使分类器判 drop 也必须送 LLM（名单核对不能被短路）。"""
+    msg = _msg(10, text="[名单/图片文字识别]\n张三\n李四")
+    ledger, judge = _run([msg], {"enabled": True, "drop_below": 0.9})
+    assert 10 in judge.calls, "名单图必须进判定层，分类器不得丢弃"
+    assert all(k.get("source") != "classifier" for _a, k in ledger.training), \
+        "豁免消息不应落 classifier 负样本"
+
+
+def test_identity_alias_mention_exempt_from_drop(model_dir):
+    """正文点名我的 display/aliases：分类器不得丢弃，身份判定要照常跑。"""
+    ident = {"display": "张学友", "aliases": "歌神,学友哥", "role": "班长"}
+    msg = _msg(11, text="@张学友 明天交材料")
+    ledger, judge = _run([msg], {"enabled": True, "drop_below": 0.9},
+                         identities={"g1": ident})
+    assert 11 in judge.calls, "点名我（display 命中）应豁免 drop"
+    # 换别名命中
+    msg2 = _msg(12, text="请学友哥统计人数")
+    ledger2, judge2 = _run([msg2], {"enabled": True, "drop_below": 0.9},
+                           identities={"g1": ident})
+    assert 12 in judge2.calls, "点名我（aliases 命中）应豁免 drop"
+
+
+def test_identity_exempt_requires_min_name_length(model_dir):
+    """单字身份名不过滤：否则『明』这类字会误豁免大量普通消息。"""
+    from localdigest.pipeline.collect import identity_exempt_from_drop
+    assert identity_exempt_from_drop("明天开会", {"display": "明"}) is None
+    assert identity_exempt_from_drop("明天开会", {"display": ""}) is None
+    assert identity_exempt_from_drop("普通闲聊", None) is None
+    assert identity_exempt_from_drop("张学友请注意", {"display": "张学友"}) == \
+        "点名「张学友」"
 
 
 def test_collect_disabled_bypasses_classifier(model_dir):

@@ -37,6 +37,47 @@ def _media_signature(media_config: dict | None) -> str:
     ))
 
 
+def identity_exempt_from_drop(text: str, identity: dict | None) -> str | None:
+    """P4 身份豁免：命中身份信号的消息不得被分类器 drop，必须进判定层。
+
+    分类器只判「是不是通知」，窗口里的身份已脱敏成 ``<PERSON_n>``，看不出
+    「跟我有没有关」。而身份的三处消费（名单图 match_name_list、点名放宽
+    rule_based_notice、LLM 的 identity_relevance）全在 ``_judge_and_store`` 里——
+    分类器一旦 drop，这些判定就被短路。所以带身份信号的消息一律豁免。
+
+    用**富化后的原始 text** 判定（名字/名单标记都还在），不能用 build_window
+    的脱敏窗口。识别两类信号：
+      1. 名单图标记 ``[名单/图片文字识别]``：必须走名单核对 + 派生活动待办；
+      2. 正文出现本群 display / aliases（逗号分隔串，逐个 match）：@我/点名我。
+
+    Args:
+        text: 富化后的消息正文（未脱敏）。
+        identity: ``identities.get(msg.peer)``，形如 ``{display, aliases, role}``。
+
+    Returns:
+        命中的原因字符串，或 None（无身份信号，可正常走分类器）。
+    """
+    content = str(text or "")
+    if "[名单/图片文字识别]" in content:
+        return "名单图"
+    ident = identity or {}
+    names: list[str] = []
+    display = str(ident.get("display") or "").strip()
+    if display:
+        names.append(display)
+    aliases = ident.get("aliases") or ""
+    # aliases 落盘为逗号分隔串（GUI identity_map），兼容 list 以防手改配置。
+    if isinstance(aliases, str):
+        names.extend(p.strip() for p in aliases.replace("，", ",").split(","))
+    else:
+        names.extend(str(a).strip() for a in aliases)
+    for name in names:
+        # 单字/空串过于常见（如「明」「1」），会误豁免大量消息，放宽过滤器形同虚设。
+        if len(name) >= 2 and name in content:
+            return f"点名「{name}」"
+    return None
+
+
 def in_time_range(ts: int, cfg: dict | None,
                   global_min_time: int | None = None) -> bool:
     """P0-18：时间范围判定，区间统一左闭右开 ``[start, end)``。
@@ -194,7 +235,7 @@ def collect_once(source: MessageSource, ledger: Ledger, judge: Judge,
             classifier_config = get_classifier_config()
         except Exception:  # noqa: BLE001
             classifier_config = {"force_all_llm": True}
-    classifier_stats = {"drops": 0, "calls": 0, "direct": 0}
+    classifier_stats = {"drops": 0, "calls": 0, "direct": 0, "exempt": 0}
 
     def _classifier_action(msg: Message, gname: str) -> str | None:
         """返回 'drop'/'llm'/'direct'，分类器不可用或异常时返回 None（=走 LLM）。
@@ -218,6 +259,15 @@ def collect_once(source: MessageSource, ledger: Ledger, judge: Judge,
                 return None
             classifier_stats["calls"] += 1
             if decision.action == "drop":
+                # P4-D 身份豁免：名单图 / 点名我的消息带身份信号，身份判定在
+                # _judge_and_store 里，分类器 drop 会短路它 → 一律改走 LLM。
+                exempt = identity_exempt_from_drop(
+                    getattr(msg, "text", ""), identities.get(msg.peer))
+                if exempt:
+                    classifier_stats["exempt"] += 1
+                    log(f"[分类器豁免 msg#{msg.msg_id}] 命中{exempt}，"
+                        f"p(通知)={decision.prob:.3f} 但带身份信号，改送 LLM 判定")
+                    return None
                 classifier_stats["drops"] += 1
                 log(f"[分类器丢弃 msg#{msg.msg_id}] "
                     f"p(通知)={decision.prob:.3f} < {decision.used_threshold}（不送 LLM）")
@@ -279,6 +329,7 @@ def collect_once(source: MessageSource, ledger: Ledger, judge: Judge,
             if classifier_stats["calls"]:
                 log(f"[分类器本轮] 判定 {classifier_stats['calls']} 条，"
                     f"丢弃 {classifier_stats['drops']} 条不送 LLM，"
+                    f"身份豁免 {classifier_stats['exempt']} 条改送 LLM，"
                     f"高置信 {classifier_stats['direct']} 条")
             shadow.purge_expired(todo_repo.connection())
         except Exception:  # noqa: BLE001 —— 影子表失败不影响任何判定/推送
