@@ -82,6 +82,15 @@ class ProcessingLedger:
     def mark_analyzed(self, msg: Message) -> None:
         self._store.mark_analyzed(msg)
 
+    def mark_failed(self, msg: Message, base_delay: float = 60.0,
+                    max_delay: float = 600.0) -> None:
+        """判定/写库失败时记录退避，避免下一轮立即重送 LLM。
+
+        ``pipeline.collect`` 通过 ``getattr(ledger, "mark_failed", None)``
+        探测此方法；此前端口未暴露，指数退避实际未生效。
+        """
+        self._store.mark_failed(msg, base_delay=base_delay, max_delay=max_delay)
+
     def record_scan(self, last_msg_id: int, total: int, pending: int) -> None:
         self._store.record_scan(last_msg_id, total, pending)
 
