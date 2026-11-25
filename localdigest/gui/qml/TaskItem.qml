@@ -26,6 +26,10 @@ Item {
     property bool animate: true
     // 日历页只查看/勾选/展开，不显示置顶/编辑/更多。
     property bool showActions: true
+    // P2-E：来源消息列表（待办页传入 bridge；日历页 index 属于 calendarDayModel，不传）。
+    property var bridge: null
+    readonly property var sources: task.bridge && task.expanded
+                                   ? task.bridge.todoSources(task.index) : []
 
     // 阶段一溯源（普通 property 带默认值，兼容未提供这些 role 的调用方）：
     // needReview=时间置信度低，timeExpr=识别到的原文时间串，timeHint=解析依据。
@@ -315,8 +319,9 @@ Item {
                 wrapMode: Text.WordWrap
                 textFormat: Text.PlainText
             }
+            // 单条来源（旧路径）：仅在尚未建立多对多关联时显示，避免与下方列表重复。
             Text {
-                visible: task.sourceText !== ""
+                visible: task.sourceText !== "" && task.sources.length === 0
                 width: parent.width
                 text: (task.sourceSender !== "" ? task.sourceSender + "：" : "") + task.sourceText
                 color: Theme.faint
@@ -327,13 +332,57 @@ Item {
                 textFormat: Text.PlainText
             }
             Text {
-                visible: task.sourceGroup !== ""
+                visible: task.sourceGroup !== "" && task.sources.length === 0
                 width: parent.width
                 text: "来源  " + task.sourceGroup
                 color: Theme.faint
                 font.family: Theme.fontFamily
                 font.pixelSize: Theme.fontSizeAux
                 textFormat: Text.PlainText
+            }
+            // P2-E：一条待办可能由原始消息 + 多条改期消息共同派生，逐条列出。
+            Text {
+                visible: task.sources.length > 0
+                width: parent.width
+                text: "关联消息  " + task.sources.length + " 条"
+                color: Theme.faint
+                font.family: Theme.fontFamily
+                font.pixelSize: Theme.fontSizeAux
+                textFormat: Text.PlainText
+            }
+            Repeater {
+                model: task.sources
+                delegate: Column {
+                    id: sourceItem
+                    required property var modelData
+                    width: detailColumn.width
+                    spacing: 0
+
+                    Text {
+                        width: parent.width
+                        text: (modelData.roleText || "来源消息")
+                              + (modelData.source_group ? " · " + modelData.source_group : "")
+                              + (modelData.source_sender ? " · " + modelData.source_sender : "")
+                        color: Theme.faint
+                        font.family: Theme.fontFamily
+                        font.pixelSize: Theme.fontSizeAux
+                        textFormat: Text.PlainText
+                        elide: Text.ElideRight
+                    }
+                    Text {
+                        visible: !!modelData.source_text
+                        width: parent.width
+                        text: modelData.source_text || ""
+                        color: Theme.faint
+                        font.family: Theme.fontFamily
+                        font.pixelSize: Theme.fontSizeAux
+                        lineHeight: Theme.lineHeightNormal
+                        wrapMode: Text.WordWrap
+                        maximumLineCount: 3
+                        elide: Text.ElideRight
+                        textFormat: Text.PlainText
+                    }
+                }
             }
             // 阶段一溯源：AI 摘录的时间原文 + 解析依据（低置信时用暖色提示核对）
             Text {

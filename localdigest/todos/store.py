@@ -272,14 +272,35 @@ def link_todo_message(conn, todo_id: str, message_key: str | None,
 
 
 def todo_sources(conn, todo_id: str) -> list[dict]:
-    """待办的全部来源消息（P2-E，供详情展示）。表不存在时返回空。"""
+    """待办的全部来源消息（P2-E，供详情展示）。表不存在时返回空。
+
+    JOIN analysis_log 补齐正文/发送人/群名/平台，避免 UI 只能显示内部 message_key。
+    message_key 全局唯一，按它 JOIN 即可，不额外限定 account（老数据 account 可能为空）。
+    """
     try:
         rows = conn.execute(
-            "SELECT message_key, account, role, created_at FROM todo_message_links "
-            "WHERE todo_id=? ORDER BY created_at", (todo_id,)).fetchall()
-        return [dict(r) for r in rows]
-    except Exception:  # noqa: BLE001
-        return []
+            "SELECT l.message_key, l.account, l.role, l.created_at, "
+            "       a.content AS source_text, a.sender AS source_sender, "
+            "       a.group_name AS source_group, a.table_name AS platform "
+            "FROM todo_message_links l "
+            "LEFT JOIN analysis_log a ON a.message_key = l.message_key "
+            "WHERE l.todo_id=? ORDER BY l.created_at, l.message_key",
+            (todo_id,)).fetchall()
+        out = []
+        for r in rows:
+            d = dict(r)
+            # QML 侧直接拿到可读标签，不必在 delegate 里维护 role→文案映射。
+            d["roleText"] = "改期消息" if d.get("role") == "correction" else "原始消息"
+            out.append(d)
+        return out
+    except Exception:  # noqa: BLE001 —— 老库缺列/缺表时退回最小查询，绝不阻塞 GUI
+        try:
+            rows = conn.execute(
+                "SELECT message_key, account, role, created_at FROM todo_message_links "
+                "WHERE todo_id=? ORDER BY created_at", (todo_id,)).fetchall()
+            return [dict(r) for r in rows]
+        except Exception:  # noqa: BLE001
+            return []
 
 
 async def create_todo(data: dict) -> dict:

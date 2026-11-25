@@ -149,6 +149,8 @@ Item {
 
                 delegate: TaskItem {
                     animate: list.count <= 80
+                    // 待办页 index 即 todo 列表行号，可查多对多来源；日历页语义不同不传。
+                    bridge: root.bridge
                     onDoneToggled: (row, done) => {
                         if (root.bridge) root.bridge.setTodoDone(row, done)
                     }
