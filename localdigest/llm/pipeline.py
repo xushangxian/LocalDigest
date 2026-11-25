@@ -454,12 +454,19 @@ def analyze_message(backend: LLMBackend, msg: Message, group_name: str,
     return _analyze_once(backend, msg, group_name, tpl, history_titles, my_identity)
 
 
-def analyze_batch(backend: LLMBackend, messages: list[Message], group_name: str) -> list[dict]:
-    """同一会话的多条消息一次喂，返回拆分后的通知数组。"""
+def analyze_batch(backend: LLMBackend, messages: list[Message], group_name: str,
+                  prompt_tpl: str | None = None) -> list[dict]:
+    """同一会话的多条消息一次喂，返回拆分后的通知数组。
+
+    ``prompt_tpl`` 缺省时走 :func:`prompts.effective_prompt`，与单条路径
+    :func:`analyze_message` 一致——这样设置页保存的自定义 prompt 对批量
+    判定同样生效。此前硬编码 ``NOTICE_PROMPT`` 会让自定义 prompt 失效。
+    """
     # 用安全渲染而非 str.format：用户自定义 prompt 常含 JSON 花括号，
     # format 会把它当字段名抛 KeyError（见 prompts.render_prompt 的说明）。
+    tpl = prompt_tpl or prompts.effective_prompt()
     prompt = prompts.render_prompt(
-        prompts.NOTICE_PROMPT,
+        tpl,
         group_name=group_name,
         context=prompts.build_context([_msg_ctx(m) for m in messages]),
     )

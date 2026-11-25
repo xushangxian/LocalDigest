@@ -31,6 +31,7 @@ Item {
     property string openaiModel: ""
     property string openaiKey: ""
     property bool autoApprove: false
+    property bool forceAllLlm: false
     // 阶段 13：媒体富化三个开关 + 依赖可用性（var 便于放 bool 状态）
     property bool mediaOcr: false
     property bool mediaAsr: false
@@ -110,6 +111,8 @@ Item {
         openaiModel = l.openai_model || ""
         openaiKey = l.openai_api_key || ""
         autoApprove = s.auto_approve === true
+        var cf = s.classifier || {}
+        forceAllLlm = cf.force_all_llm === true
         var md = s.media || {}
         mediaOcr = md.ocr_enabled === true
         mediaAsr = md.asr_enabled === true
@@ -1032,6 +1035,15 @@ Item {
                     onToggled: {
                         root.autoApprove = checked
                         if (root.bridge) root.bridge.setAutoApprove(checked)
+                    }
+                }
+                AppCheckbox {
+                    objectName: "forceAllLlmToggle"
+                    text: "强制全量 LLM 判定（分类器逃生开关：怀疑漏判时开启，所有消息跳过本地分类器直接送大模型）"
+                    checked: root.forceAllLlm
+                    onToggled: {
+                        root.forceAllLlm = checked
+                        if (root.bridge) root.bridge.setForceAllLlm(checked)
                     }
                 }
 

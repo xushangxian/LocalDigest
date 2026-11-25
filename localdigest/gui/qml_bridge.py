@@ -1236,6 +1236,7 @@ class Backend(QObject):
         self._runlog_only_errors = False
         self._runlog_search = ""
         self._runlog_level = ""
+        self._force_all_llm = False         # P4 分类器逃生：强制全量走 LLM
         self._settings: dict = {}           # 设置页最近一次读取的完整快照
         self._account_info = ""
         self._bg_color = "#ffffff"
@@ -1298,6 +1299,11 @@ class Backend(QObject):
     def showLowRelevance(self) -> bool:  # noqa: N802
         """P0-13：是否显示「低相关」审批项（默认关闭）。"""
         return self._show_low_relevance
+
+    @Property(bool, notify=settingsSaved)
+    def forceAllLlm(self) -> bool:  # noqa: N802
+        """P4：分类器逃生开关，True 时无视权重一律走 LLM。"""
+        return self._force_all_llm
 
     @Property(bool, notify=busyChanged)
     def busy(self) -> bool:
@@ -1879,6 +1885,9 @@ class Backend(QObject):
             "window": dict(facade.window_config() or {}),
             "appearance": dict(facade.appearance() or {}),
             "auto_approve": bool(facade.auto_approve()),
+            # P4 分类器逃生开关（settings.json 的 ml.classifier，供设置页回填）
+            # getattr 兜底：FakeFacade/老 facade 无此方法时按「关闭」处理
+            "classifier": dict(getattr(facade, "classifier_config", lambda: {})() or {}),
             # 阶段 13：媒体富化开关与依赖可用性（供设置页三个开关回填/显示状态）
             # getattr 兜底：老版本/测试 FakeFacade 没有这两个方法时按「全关+未知」处理
             "media": dict(getattr(facade, "media_config", lambda: {})() or {}),
@@ -1889,6 +1898,7 @@ class Backend(QObject):
             "monitor_start": self.monitorStartText(),
             "subscription_url": facade.subscription_url(),
         }
+        self._force_all_llm = bool(self._settings["classifier"].get("force_all_llm", False))
         app = self._settings["appearance"]
         self._bg_color = app.get("bg_color") or self._bg_color
         self._accent = app.get("accent") or self._accent
@@ -2035,6 +2045,19 @@ class Backend(QObject):
         self._facade.update_settings({"auto_approve": bool(on)})
         self._settings["auto_approve"] = bool(on)
         self.settingsSaved.emit(True, "自动审批已" + ("开启" if on else "关闭"))
+
+    @Slot(bool)
+    def setForceAllLlm(self, on: bool) -> None:  # noqa: N802
+        """P4 分类器逃生开关：立即落盘 ml.classifier.force_all_llm，下一轮生效。
+
+        与 setAutoApprove 一样写 settings.json 对应分组；collect 每轮重读配置，
+        无需重启。开启后所有消息跳过分类器，一律送 LLM 判定。
+        """
+        on = bool(on)
+        self._facade.update_settings({"ml": {"classifier": {"force_all_llm": on}}})
+        self._force_all_llm = on
+        self._settings.setdefault("classifier", {})["force_all_llm"] = on
+        self.settingsSaved.emit(True, "全量 LLM 判定已" + ("开启" if on else "关闭"))
 
     @Slot(bool)
     def setMediaOcr(self, on: bool) -> None:  # noqa: N802

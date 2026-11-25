@@ -30,3 +30,46 @@ def test_render_prompt_with_json_braces():
     assert "测试群" in text
     # JSON 花括号必须原样保留，不能被当成 format 字段
     assert '{"is_notice": true, "title": "x"}' in text
+
+
+def test_analyze_batch_uses_effective_prompt(monkeypatch):
+    # 自定义 prompt 保存后，批量判定路径也要生效（此前硬编码 NOTICE_PROMPT）
+    from localdigest.core.parsers.messages import Message
+    from localdigest.llm import pipeline
+
+    marker = "【自定义批量提示词-CUSTOM-MARKER】{group_name} {context}"
+    monkeypatch.setattr(prompts, "effective_prompt", lambda: marker)
+
+    seen = {}
+
+    class FakeBackend:
+        def complete(self, prompt):
+            seen["prompt"] = prompt
+            return '[{"title":"批量通知"}]'
+
+    msg = Message(table="group", msg_id=1, time=1000, peer="g1",
+                  sender_uid="u1", sender_nick="n1", elem_type=0,
+                  text="明天开会", raw=b"")
+    result = pipeline.analyze_batch(FakeBackend(), [msg], "测试群")
+    assert result[0]["title"] == "批量通知"
+    assert "【自定义批量提示词-CUSTOM-MARKER】" in seen["prompt"]
+    assert "测试群" in seen["prompt"]
+
+
+def test_analyze_batch_accepts_explicit_prompt():
+    # 显式传入 prompt_tpl 时优先用它（与 analyze_message 一致）
+    from localdigest.core.parsers.messages import Message
+    from localdigest.llm import pipeline
+
+    seen = {}
+
+    class FakeBackend:
+        def complete(self, prompt):
+            seen["prompt"] = prompt
+            return "[]"
+
+    msg = Message(table="group", msg_id=2, time=1000, peer="g1",
+                  sender_uid="u1", sender_nick="n1", elem_type=0,
+                  text="明天开会", raw=b"")
+    pipeline.analyze_batch(FakeBackend(), [msg], "群", prompt_tpl="显式模板 {context}")
+    assert "显式模板" in seen["prompt"]
