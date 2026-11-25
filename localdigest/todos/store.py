@@ -74,11 +74,16 @@ CREATE INDEX IF NOT EXISTS idx_analysis_log_time ON analysis_log(analyzed_at);
 
 CREATE TABLE IF NOT EXISTS blocked_hashes (
     request_hash TEXT PRIMARY KEY,
+    source_message_key TEXT,
     created_at TEXT
 );
+CREATE INDEX IF NOT EXISTS idx_blocked_msgkey ON blocked_hashes(source_message_key);
 
+-- P0-7：source_message_key（消息身份，稳定）与 request_hash（措辞哈希，易变）并存。
+-- 模型改标题后 request_hash 漂移，靠 source_message_key 仍能命中人工屏蔽/修正。
 CREATE TABLE IF NOT EXISTS feedback (
     request_hash TEXT PRIMARY KEY,
+    source_message_key TEXT,
     title TEXT,
     note TEXT,
     category TEXT,
@@ -86,6 +91,7 @@ CREATE TABLE IF NOT EXISTS feedback (
     due_at TEXT,
     updated_at TEXT
 );
+CREATE INDEX IF NOT EXISTS idx_feedback_msgkey ON feedback(source_message_key);
 
 -- 事件身份索引：把「原通知 + 多次改期」归一到同一件事，用于改期覆盖旧待办。
 -- event_key = hash(account|群|归一化标题)，刻意不含 due_at（时间变了仍是同一件事）。
@@ -146,6 +152,9 @@ MIGRATIONS = [
     "ALTER TABLE todos ADD COLUMN event_day TEXT",
     "ALTER TABLE analysis_log ADD COLUMN event_day TEXT",
     "ALTER TABLE analysis_log ADD COLUMN is_signup INTEGER DEFAULT 0",
+    # P0-7：屏蔽/反馈增加稳定的消息身份键，措辞漂移后仍能命中
+    "ALTER TABLE blocked_hashes ADD COLUMN source_message_key TEXT",
+    "ALTER TABLE feedback ADD COLUMN source_message_key TEXT",
 ]
 
 
@@ -160,6 +169,9 @@ def ensure_schema_sync(conn) -> None:
     try:
         conn.execute("CREATE INDEX IF NOT EXISTS idx_todos_account ON todos(account)")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_analysis_account ON analysis_log(account)")
+        # P0-7：老库补列后索引也要补建（新库由 SCHEMA 建，这里幂等兜底）
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_blocked_msgkey ON blocked_hashes(source_message_key)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_feedback_msgkey ON feedback(source_message_key)")
     except Exception:
         pass
     conn.commit()

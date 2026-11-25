@@ -752,6 +752,74 @@ def _account() -> str:
     return get_account()
 
 
+def _is_blocked(conn: sqlite3.Connection, rh: str | None,
+                source_message_key: str | None) -> bool:
+    """P0-7：屏蔽双读——精确 request_hash 或稳定的 source_message_key。
+
+    老库记录没有 source_message_key 列值时退回精确 hash，保证兼容。
+    """
+    if not rh and not source_message_key:
+        return False
+    clauses = []
+    params: list[str] = []
+    if rh:
+        clauses.append("request_hash=?")
+        params.append(rh)
+    if source_message_key:
+        clauses.append("source_message_key=?")
+        params.append(source_message_key)
+    try:
+        return conn.execute(
+            f"SELECT 1 FROM blocked_hashes WHERE {' OR '.join(clauses)} LIMIT 1",
+            params).fetchone() is not None
+    except sqlite3.OperationalError:
+        # 极简老库缺列：退回只有 request_hash 的查询
+        if not rh:
+            return False
+        return conn.execute(
+            "SELECT 1 FROM blocked_hashes WHERE request_hash=? LIMIT 1",
+            (rh,)).fetchone() is not None
+
+
+def is_blocked_op(conn: sqlite3.Connection, op: dict) -> bool:
+    """P0-7 公开入口：按待办 op 的 request_hash + 消息身份双读屏蔽表。"""
+    return _is_blocked(conn, op.get("request_hash"),
+                       op.get("source_message_key"))
+
+
+def feedback_for_op(conn: sqlite3.Connection, op: dict) -> sqlite3.Row | None:
+    """P0-7：反馈双读——优先精确 request_hash，其次同消息的反馈。
+
+    精确 hash 命中优先（ORDER BY 保证）避免一条消息拆多条时子项串味。
+    老库缺 source_message_key 列时自动退回仅 hash 匹配。
+    """
+    rh = op.get("request_hash")
+    base = op.get("source_message_key")
+    if not rh and not base:
+        return None
+    try:
+        if rh and base:
+            return conn.execute(
+                "SELECT title, note, category, importance, due_at FROM feedback "
+                "WHERE request_hash=? OR source_message_key=? "
+                "ORDER BY (request_hash=?) DESC LIMIT 1",
+                (rh, base, rh)).fetchone()
+        if rh:
+            return conn.execute(
+                "SELECT title, note, category, importance, due_at FROM feedback "
+                "WHERE request_hash=? LIMIT 1", (rh,)).fetchone()
+        return conn.execute(
+            "SELECT title, note, category, importance, due_at FROM feedback "
+            "WHERE source_message_key=? LIMIT 1", (base,)).fetchone()
+    except sqlite3.OperationalError:
+        # 极简老库缺列
+        if not rh:
+            return None
+        return conn.execute(
+            "SELECT title, note, category, importance, due_at FROM feedback "
+            "WHERE request_hash=? LIMIT 1", (rh,)).fetchone()
+
+
 _APPROVAL_RESULTS = ("pending_approval", "approved", "rejected", "blocked")
 
 
@@ -924,9 +992,8 @@ def upsert_notice_todo(conn: sqlite3.Connection, op: dict) -> str:
     if conn.execute("SELECT 1 FROM todos WHERE operation_id=?", (oid,)).fetchone():
         return "skipped"
 
-    rh = op.get("request_hash")
-    if rh and conn.execute(
-            "SELECT 1 FROM blocked_hashes WHERE request_hash=?", (rh,)).fetchone():
+    # P0-7：双读——措辞漂移后 request_hash 会变，靠消息身份也能命中屏蔽
+    if is_blocked_op(conn, op):
         return "blocked"
 
     # ---- 改期归并：找到同一事件的旧待办 → 覆盖时间，不新建 ------------------
@@ -1098,11 +1165,9 @@ def apply_notices(conn: sqlite3.Connection, msg: Message, notices: list[dict],
 
     ops = notice_to_todo_ops(msg, notices, group_name)
 
-    # 反向学习：按子通知的 request_hash 应用用户修正
+    # P0-7 反向学习：优先精确 request_hash，措辞漂移后退回消息身份匹配
     for op in ops:
-        fb = conn.execute(
-            "SELECT title, note, category, importance, due_at FROM feedback "
-            "WHERE request_hash=?", (op["request_hash"],)).fetchone()
+        fb = feedback_for_op(conn, op)
         if fb:
             if fb["title"]:
                 op["title"] = fb["title"]

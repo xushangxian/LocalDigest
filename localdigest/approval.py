@@ -168,8 +168,15 @@ def approve(message_key: str, title: str | None = None) -> dict:
             # 目标待办已不存在 → 落到下面的普通建新路径
 
         # 用户已删除这条内容 → 不再识别
-        if rh and conn.execute(
-                "SELECT 1 FROM blocked_hashes WHERE request_hash=?", (rh,)).fetchone():
+        # P0-7：双读——措辞漂移后 request_hash 变化，用消息身份（message_key 的 base）兜底
+        try:
+            from localdigest.llm.pipeline import _is_blocked
+            _base = message_key.split("#", 1)[0]
+            _blocked = _is_blocked(conn, rh, _base)
+        except Exception:  # noqa: BLE001 —— 双读失败退回原精确匹配
+            _blocked = bool(rh and conn.execute(
+                "SELECT 1 FROM blocked_hashes WHERE request_hash=?", (rh,)).fetchone())
+        if _blocked:
             conn.execute("UPDATE analysis_log SET result='blocked' WHERE message_key=?", (message_key,))
             conn.commit()
             return {"ok": True, "blocked": True}

@@ -110,14 +110,26 @@ def _set_done(todo_id: str, done: bool) -> dict | None:
 def delete_todo(todo_id: str) -> None:
     conn = _conn()
     try:
-        row = conn.execute("SELECT request_hash FROM todos WHERE id=?", (todo_id,)).fetchone()
+        row = conn.execute(
+            "SELECT request_hash, source_message_key FROM todos WHERE id=?",
+            (todo_id,)).fetchone()
         conn.execute(
             "UPDATE todos SET removed=1, removed_at=datetime('now') WHERE id=?", (todo_id,))
-        # 记录正文哈希 → 之后 AI 不再识别这条内容（删除即屏蔽）
-        if row and row["request_hash"]:
-            conn.execute(
-                "INSERT OR IGNORE INTO blocked_hashes (request_hash, created_at) "
-                "VALUES (?, datetime('now'))", (row["request_hash"],))
+        # P0-7：删除即屏蔽。同时记录正文哈希 + 稳定消息身份，
+        # 模型改标题后 request_hash 漂移，靠 source_message_key 仍能屏蔽。
+        if row and (row["request_hash"] or row["source_message_key"]):
+            try:
+                conn.execute(
+                    "INSERT OR IGNORE INTO blocked_hashes "
+                    "(request_hash, source_message_key, created_at) "
+                    "VALUES (?,?, datetime('now'))",
+                    (row["request_hash"], row["source_message_key"]))
+            except sqlite3.OperationalError:
+                # 老库缺列：退回只写 request_hash
+                if row["request_hash"]:
+                    conn.execute(
+                        "INSERT OR IGNORE INTO blocked_hashes (request_hash, created_at) "
+                        "VALUES (?, datetime('now'))", (row["request_hash"],))
         conn.commit()
     finally:
         conn.close()
@@ -134,17 +146,35 @@ def edit_todo(todo_id: str, data: dict) -> dict | None:
 def _record_feedback(rh: str, data: dict, updated: dict) -> None:
     conn = _conn()
     try:
-        conn.execute(
-            "INSERT INTO feedback (request_hash, title, note, category, importance, due_at, updated_at) "
-            "VALUES (?,?,?,?,?,?,datetime('now')) "
-            "ON CONFLICT(request_hash) DO UPDATE SET "
-            "title=excluded.title, note=excluded.note, category=excluded.category, "
-            "importance=excluded.importance, due_at=excluded.due_at, updated_at=excluded.updated_at",
-            (rh, data.get("title", updated.get("title")),
-             data.get("note", updated.get("note")),
-             data.get("category", updated.get("category")),
-             data.get("importance", updated.get("importance")),
-             data.get("due_at", updated.get("due_at"))))
+        # P0-7：反馈同时记录稳定消息身份，模型改措辞后仍能按 source_message_key 命中
+        base = updated.get("source_message_key")
+        payload = (
+            rh, base,
+            data.get("title", updated.get("title")),
+            data.get("note", updated.get("note")),
+            data.get("category", updated.get("category")),
+            data.get("importance", updated.get("importance")),
+            data.get("due_at", updated.get("due_at")),
+        )
+        try:
+            conn.execute(
+                "INSERT INTO feedback "
+                "(request_hash, source_message_key, title, note, category, importance, due_at, updated_at) "
+                "VALUES (?,?,?,?,?,?,?,datetime('now')) "
+                "ON CONFLICT(request_hash) DO UPDATE SET "
+                "source_message_key=excluded.source_message_key, "
+                "title=excluded.title, note=excluded.note, category=excluded.category, "
+                "importance=excluded.importance, due_at=excluded.due_at, updated_at=excluded.updated_at",
+                payload)
+        except sqlite3.OperationalError:
+            # 老库缺列：退回原 7 列写法
+            conn.execute(
+                "INSERT INTO feedback (request_hash, title, note, category, importance, due_at, updated_at) "
+                "VALUES (?,?,?,?,?,?,datetime('now')) "
+                "ON CONFLICT(request_hash) DO UPDATE SET "
+                "title=excluded.title, note=excluded.note, category=excluded.category, "
+                "importance=excluded.importance, due_at=excluded.due_at, updated_at=excluded.updated_at",
+                (rh, payload[2], payload[3], payload[4], payload[5], payload[6]))
         conn.commit()
     finally:
         conn.close()
