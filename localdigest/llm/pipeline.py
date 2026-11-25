@@ -379,7 +379,10 @@ def analyze_message(backend: LLMBackend, msg: Message, group_name: str,
 
 def analyze_batch(backend: LLMBackend, messages: list[Message], group_name: str) -> list[dict]:
     """同一会话的多条消息一次喂，返回拆分后的通知数组。"""
-    prompt = prompts.NOTICE_PROMPT.format(
+    # 用安全渲染而非 str.format：用户自定义 prompt 常含 JSON 花括号，
+    # format 会把它当字段名抛 KeyError（见 prompts.render_prompt 的说明）。
+    prompt = prompts.render_prompt(
+        prompts.NOTICE_PROMPT,
         group_name=group_name,
         context=prompts.build_context([_msg_ctx(m) for m in messages]),
     )
