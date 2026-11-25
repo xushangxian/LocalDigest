@@ -174,9 +174,10 @@ class LocalFacade:
         return store_sync.dedupe_agent_todos()
 
     # ---------------------------------------------------------- 审批
-    def pending_approvals(self, limit=200):
+    def pending_approvals(self, limit=200, include_low_relevance=False):
         from localdigest import approval
-        return approval.pending_queue(limit=limit)
+        return approval.pending_queue(
+            limit=limit, include_low_relevance=include_low_relevance)
 
     def pending_count(self):
         from localdigest import approval

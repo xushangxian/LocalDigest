@@ -50,14 +50,32 @@ def _account_clause(conn) -> tuple[str, tuple]:
     return f" AND (account IN ({ph}) OR account='')", tuple(keys)
 
 
-def pending_queue(limit: int = 200) -> list[dict]:
-    """待审批的判定列表（最新在前）。"""
+def pending_queue(limit: int = 200, include_low_relevance: bool = False) -> list[dict]:
+    """待审批的判定列表（最新在前）。
+
+    P0-13：默认过滤「低相关」项（identity_relevance=unrelated 或
+    suggest_action=ignore）——这类是 LLM 判定明确与我无关/建议忽略的噪音，
+    不进默认审批列表，但记录仍在库里（不物理丢弃，避免误删真实待办）。
+    需要查看时传 ``include_low_relevance=True``（GUI 的「显示低相关」开关）。
+
+    老库缺 identity_relevance/suggest_action 列时自动跳过过滤（保持旧行为）。
+    """
     conn = _conn()
     try:
         clause, params = _account_clause(conn)
+        low_clause = ""
+        if not include_low_relevance:
+            cols = {r[1] for r in conn.execute("PRAGMA table_info(analysis_log)")}
+            conds = []
+            if "identity_relevance" in cols:
+                conds.append("IFNULL(identity_relevance,'')!='unrelated'")
+            if "suggest_action" in cols:
+                conds.append("IFNULL(suggest_action,'')!='ignore'")
+            if conds:
+                low_clause = " AND " + " AND ".join(conds)
         rows = conn.execute(
-            "SELECT * FROM analysis_log WHERE result='pending_approval'" + clause +
-            " ORDER BY analyzed_at DESC LIMIT ?",
+            "SELECT * FROM analysis_log WHERE result='pending_approval'" + low_clause +
+            clause + " ORDER BY analyzed_at DESC LIMIT ?",
             (*params, limit),
         ).fetchall()
         return [dict(r) for r in rows]

@@ -11,6 +11,7 @@ import hashlib
 import json
 import re
 import sqlite3
+import threading
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -19,6 +20,50 @@ from localdigest.llm import prompts
 from localdigest.llm.backends import LLMBackend
 from localdigest.processing.scheduler import ScanResult, scan_once
 from localdigest.processing.store import ProcessingStore, content_hash, message_key
+
+
+# ---------------------------------------------------------------- P0-14 截断可观测
+MAX_NOTICES = 12  # 单条消息最多落库的通知数（模型偶发吐出十几条时的保护上限）
+
+_trunc_lock = threading.Lock()
+_trunc_stats = {"llm_output": 0, "todo_ops": 0}
+
+
+def report_truncation(kind: str, total: int, kept: int,
+                      titles: list[str] | None = None) -> None:
+    """一处截断发生时的可观测入口：写 runlog（明确"截断 N 条"）+ 累加计数。
+
+    ``kind`` 取 ``llm_output``（模型原始输出被截）或 ``todo_ops``（转待办时被截）。
+    计数由 collect 每轮读取并写入 pipeline_metrics，不参与任何判定。
+    """
+    dropped = max(0, total - kept)
+    if dropped <= 0:
+        return
+    try:
+        from localdigest import runlog
+        sample = "；".join((titles or [])[:3])
+        runlog.warn(
+            f"通知数截断（{kind}）：模型/消息含 {total} 条，仅保留 {kept} 条，"
+            f"丢弃 {dropped} 条" + (f"；被丢弃示例：{sample}" if sample else ""))
+        runlog.detail(
+            f"===TRUNCATION {kind} total={total} kept={kept} dropped={dropped}===\n"
+            + "\n".join(titles or []), topic="analysis")
+    except Exception:  # noqa: BLE001 —— 日志不影响判定
+        pass
+    with _trunc_lock:
+        _trunc_stats[kind] = _trunc_stats.get(kind, 0) + dropped
+
+
+def take_truncation_stats() -> dict:
+    """读取并清零本轮截断计数（collect 在写 metrics 时调用）。
+
+    单线程扫描 + 锁保护；多次读取幂等（读完清零），不重复计入下一轮。
+    """
+    with _trunc_lock:
+        snapshot = dict(_trunc_stats)
+        _trunc_stats["llm_output"] = 0
+        _trunc_stats["todo_ops"] = 0
+    return snapshot
 
 
 def extract_json(text: str) -> dict:
@@ -87,8 +132,12 @@ def extract_json_array(text: str) -> list[dict]:
     else:
         items = []
 
+    # P0-14：截断改可观测——超限条数写 runlog + metrics，不再静默丢弃。
+    if len(items) > MAX_NOTICES:
+        report_truncation("llm_output", len(items), MAX_NOTICES,
+                          [str(it.get("title") or "") for it in items[MAX_NOTICES:]])
     cleaned: list[dict] = []
-    for it in items[:12]:
+    for it in items[:MAX_NOTICES]:
         if not any(it.get(k) for k in ("title", "category", "due_at", "note")):
             continue
         cleaned.append({
@@ -224,7 +273,8 @@ def _retry_needed(raw: str, items: list[dict]) -> bool:
 
 def analyze_prompt(backend: LLMBackend, prompt: str,
                    retry_prompt: str | None = None,
-                   source_text: str = "", when: datetime | None = None) -> tuple[list[dict], str]:
+                   source_text: str = "", when: datetime | None = None,
+                   my_names: tuple[str, ...] | None = None) -> tuple[list[dict], str]:
     """跑一次分析，返回 (通知数组, 实际原始输出)。
 
     - 输出不是 JSON → 用短提示词重试一次；
@@ -243,7 +293,7 @@ def analyze_prompt(backend: LLMBackend, prompt: str,
         if (raw2 or "").strip() not in ("[]", "[ ]", ""):
             raw = raw2   # 保留真正失败的输出，便于界面排查
     if not items and source_text:
-        fb = rule_based_notice(source_text, when)
+        fb = rule_based_notice(source_text, when, my_names=my_names)
         if fb:
             return fb, raw + "\n[规则兜底]"
     return items, raw
@@ -290,9 +340,17 @@ def _analyze_once(backend: LLMBackend, msg: Message, group_name: str,
     # 避免每条消息刷屏；调试时可对照 logs/analysis.log 逐步核对喂给模型的内容。
     runlog.log(f"AI 送入模型 [msg#{msg.msg_id} {group_name}]：上下文 {len(ctx)} 字，prompt {len(prompt)} 字（完整内容见 logs/analysis.log）")
     runlog.detail(f"===PROMPT msg#{msg.msg_id}===\n{prompt}", topic="analysis")
+    # P0-15：把我的身份别名传给规则兜底，支持「@我 + 事项词」也算通知
+    _my_names: tuple[str, ...] = ()
+    if my_identity:
+        _my_names = tuple(
+            str(x).strip() for x in
+            ([my_identity.get("display")] + list(my_identity.get("aliases") or []))
+            if x and str(x).strip())
     items, raw = analyze_prompt(
         backend, prompt, retry, source_text=msg.text,
-        when=datetime.fromtimestamp(msg.time) if msg.time else None)
+        when=datetime.fromtimestamp(msg.time) if msg.time else None,
+        my_names=_my_names)
     if identity_text:
         for it in items:
             it["identity_snapshot"] = identity_text
@@ -328,7 +386,17 @@ def _analyze_once(backend: LLMBackend, msg: Message, group_name: str,
     return items
 
 
-TITLE_SIMILARITY = 0.6
+def title_similarity_threshold() -> float:
+    """P0-12：标题相似度唯一权威阈值，统一读 settings.batch.title_similarity。
+
+    此前三处硬编码/动态读取不一致（0.6 / 0.75 / 0.60），改配置只影响一处。
+    配置读不到时退回保守默认 0.60，限幅仍由 settings.get_batch_config 负责。
+    """
+    try:
+        from localdigest import settings as _settings
+        return float(_settings.get_batch_config().get("title_similarity", 0.60))
+    except Exception:  # noqa: BLE001 —— 配置异常退回保守默认
+        return 0.60
 
 
 def _same_event(a: dict, b: dict) -> bool:
@@ -336,6 +404,7 @@ def _same_event(a: dict, b: dict) -> bool:
 
     小模型每轮给出的标题措辞会变（「毕业答辩」/「毕业论文答辩」/
     「参加毕业论文答辩」），单纯按标题相等去重挡不住。
+    阈值统一走 :func:`title_similarity_threshold`（P0-12）。
     """
     if (a.get("due_at") or "") != (b.get("due_at") or ""):
         return False
@@ -347,7 +416,7 @@ def _same_event(a: dict, b: dict) -> bool:
     # 互相包含（「毕业论文答辩」⊂「参加毕业论文答辩」）视为同一件事
     if ta in tb or tb in ta:
         return True
-    return difflib.SequenceMatcher(None, ta, tb).ratio() >= TITLE_SIMILARITY
+    return difflib.SequenceMatcher(None, ta, tb).ratio() >= title_similarity_threshold()
 
 
 def _merge_variants(primary: list[dict], other: list[dict]) -> list[dict]:
@@ -463,16 +532,18 @@ def _find_event_todo(conn: sqlite3.Connection, event_key: str, acct: str,
             return tid, due
         # 短标题（归一化后 <3 字）不参与模糊匹配，只用上面的精确相等：
         # 「会议」vs「会议安排」相似度 0.67 会被 0.6 阈值误并，必须挡住。
+        # P0-12：跳过时写日志，便于排查「改期为什么没归并到旧待办」。
         if len(nt) < 3 or len(normalized_title) < 3:
+            try:
+                from localdigest import runlog
+                runlog.log(f"标题过短跳过模糊匹配：候选「{title}」归一化为「{nt}」，"
+                           f"新事项归一化为「{normalized_title}」（<3 字只用精确相等）")
+            except Exception:  # noqa: BLE001 —— 日志不影响判定
+                pass
             continue
         ratio = difflib.SequenceMatcher(None, nt, normalized_title).ratio()
-        # 阈值可配置（settings.batch.title_similarity，默认 0.60）
-        threshold = 0.75
-        try:
-            from localdigest import settings as _settings
-            threshold = float(_settings.get_batch_config().get("title_similarity", 0.60))
-        except Exception:  # noqa: BLE001 —— 配置读不到时用保守默认
-            pass
+        # P0-12：三处阈值统一读 settings.batch.title_similarity
+        threshold = title_similarity_threshold()
         if ratio >= threshold and ratio > best_ratio:
             best, best_ratio = (tid, due), ratio
     return best
@@ -677,7 +748,12 @@ def notice_to_todo_ops(msg: Message, notices: list[dict], group_name: str) -> li
     base = message_key(msg)
     ops: list[dict] = []
     seen: set[str] = set()
-    for raw_a in (notices or [])[:12]:
+    _notices = list(notices or [])
+    # P0-14：超限截断可观测（在去重前按原始条数上报，与 LLM 输出侧对照）
+    if len(_notices) > MAX_NOTICES:
+        report_truncation("todo_ops", len(_notices), MAX_NOTICES,
+                          [str(a.get("title") or "") for a in _notices[MAX_NOTICES:]])
+    for raw_a in _notices[:MAX_NOTICES]:
         # 报名两阶段：报名类的 due_at 改为发布日（今天去报名），
         # 活动举办日存 event_day，供名单命中后派生活动待办。不进去重键。
         try:
@@ -1405,7 +1481,8 @@ def run_pipeline(msg_db_path: str | Path,
         if wechat_msg_db and Path(wechat_msg_db).exists():
             from localdigest.core.wechat_messages import iter_wechat_messages
             set_account(wechat_account)
-            wm = iter_wechat_messages(wechat_msg_db)
+            # P0-18：min_time 下推到仓储层；Python 层再过滤一次保证兼容/幂等。
+            wm = iter_wechat_messages(wechat_msg_db, min_time=min_time)
             if min_time is not None:
                 wm = (m for m in wm if m.time >= min_time)
             if only_peers is not None:

@@ -1222,6 +1222,7 @@ class Backend(QObject):
         self._todo_search = ""
         self._approval_search = ""
         self._approval_category = ""
+        self._show_low_relevance = False     # P0-13：默认过滤低相关审批项
         self._calendar_month = None          # "YYYY-MM"，None = 跟随当前月份
         self._selected_day = None            # "YYYY-MM-DD"
         self._calendar_rows: list[dict] = []
@@ -1292,6 +1293,11 @@ class Backend(QObject):
     @Property(str, notify=approvalsFilterChanged)
     def approvalCategory(self) -> str:  # noqa: N802
         return self._approval_category
+
+    @Property(bool, notify=approvalsFilterChanged)
+    def showLowRelevance(self) -> bool:  # noqa: N802
+        """P0-13：是否显示「低相关」审批项（默认关闭）。"""
+        return self._show_low_relevance
 
     @Property(bool, notify=busyChanged)
     def busy(self) -> bool:
@@ -1703,7 +1709,9 @@ class Backend(QObject):
     # ---------------------------------------------------------- 审批
     @Slot()
     def refreshApprovals(self) -> None:  # noqa: N802
-        items = list(self._facade.pending_approvals(limit=200) or [])
+        # P0-13：默认过滤低相关项，记录不物理删除；开关开启后一并显示。
+        items = list(self._facade.pending_approvals(
+            limit=200, include_low_relevance=self._show_low_relevance) or [])
         # P0-6：并入「变更待人工恢复」（曾拒绝/屏蔽且正文被改）。
         # 这些行 status=needs_review，用户批准即人工恢复审批；不自动重建。
         try:
@@ -1744,6 +1752,16 @@ class Backend(QObject):
         if category == self._approval_category:
             return
         self._approval_category = category
+        self.approvalsFilterChanged.emit()
+        self.refreshApprovals()
+
+    @Slot(bool)
+    def setShowLowRelevance(self, show: bool) -> None:  # noqa: N802
+        """P0-13：切换是否显示低相关审批项（仅影响展示，不改审批状态）。"""
+        show = bool(show)
+        if show == self._show_low_relevance:
+            return
+        self._show_low_relevance = show
         self.approvalsFilterChanged.emit()
         self.refreshApprovals()
 
