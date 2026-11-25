@@ -79,37 +79,57 @@ def test_stats_on_missing_table_returns_zero():
     assert s["total"] == 0 and s["remaining"] == 500
 
 
-def test_gate_rejects_unbalanced_and_short_of_target():
+def test_gate_rejects_when_judged_samples_short():
     c = _conn()
-    # 只有 2 条真实 + 500 条合成，合成绝不能把门禁刷过
+    # 2 条真实判定 + 500 条合成，合成绝不把门禁刷过
     _log(c, "m1", 1, "明天开会")
     _log(c, "m2", 0, "收到")
     training_data.backfill_from_analysis_log(c)
     training_data.generate_synthetic(c, 500)
     g = training_data.check_gate(c)
     assert g["passed"] is False
-    assert any("真实样本不足" in r for r in g["reasons"])
-    assert g["real_positive"] == 1 and g["real_negative"] == 1
-    assert g["class_ratio"] == 0.5, "合成样本不得改变真实样本的正负口径"
+    assert any("判定样本不足" in r for r in g["reasons"])
+    assert g["judged"] == 2 and g["synthetic"] == 500
 
 
-def test_gate_passes_with_small_target_and_balanced_classes():
+def test_gate_passes_with_small_target_and_min_positive():
     c = _conn()
     _log(c, "m1", 1, "明天开会")
     _log(c, "m2", 0, "收到")
     training_data.backfill_from_analysis_log(c)
-    g = training_data.check_gate(c, target=2)
+    g = training_data.check_gate(c, target=2, min_positive=1)
     assert g["passed"] is True
     assert g["reasons"] == []
-    assert g["target"] == 2
+    assert g["target"] == 2 and g["judged_positive"] == 1
 
 
-def test_gate_rejects_one_sided_real_samples():
+def test_gate_rejects_when_positive_too_few_even_if_total_enough():
+    """总数够但正样本不够 → 拒绝（新版门禁：绝对数，不看比例）。"""
     c = _conn()
     for i in range(5):
-        _log(c, f"m{i}", 1, "明天开会")
+        _log(c, f"m{i}", 0, "收到")
     training_data.backfill_from_analysis_log(c)
-    g = training_data.check_gate(c, target=3)
+    g = training_data.check_gate(c, target=3, min_positive=2)
     assert g["passed"] is False
-    assert any("正负比例失衡" in r for r in g["reasons"])
-    assert g["real_negative"] == 0
+    assert any("正样本不足" in r for r in g["reasons"])
+    assert g["judged_positive"] == 0 and g["judged_negative"] == 5
+
+
+def test_gate_cheap_rule_negatives_do_not_inflate_count():
+    """规则廉价负例再多，也不能把判定样本数与正样本数撑起来。"""
+    c = _conn()
+    _log(c, "m1", 1, "明天开会")
+    training_data.backfill_from_analysis_log(c)
+    # 直接塞 300 条 rule 负样本
+    from localdigest.core.parsers.messages import Message
+    from localdigest import shadow
+    for i in range(300):
+        m = Message(table="group", msg_id=1000 + i, time=0, peer="g",
+                    sender_uid="u", sender_nick="n", elem_type=1,
+                    text="收到", raw=b"")
+        shadow.record_training(c, f"rule-{i}", m, "", [], None, source="rule")
+    g = training_data.check_gate(c, target=500, min_positive=50)
+    assert g["rule_negative"] == 300
+    assert g["judged"] == 1, "规则负例不得计入判定样本"
+    assert g["judged_positive"] == 1
+    assert any("判定样本不足" in r for r in g["reasons"])

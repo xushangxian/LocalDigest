@@ -28,13 +28,16 @@ class QQWechatSource:
         self.wechat_dir = Path(wechat_dir) if wechat_dir else None
         self.dingtalk_plain = Path(dingtalk_plain) if dingtalk_plain else None
 
-    def peers(self, only_peers: set[str] | None = None) -> Iterable[Message]:
+    def peers(self, only_peers: set[str] | None = None,
+              min_time: int | None = None) -> Iterable[Message]:
         # QQ repo 原生群号/uid，不带前缀；only_peers 里可能混有 wx:/dt:，
         # 这里只挑纯 QQ peer（非 xxx: 形式）传下去。
         qq_only = None
         if only_peers is not None:
             qq_only = {p for p in only_peers if not str(p).startswith(("wx:", "dt:"))}
-        return iter_messages(self.qq_plain, only_peers=qq_only)
+        # min_time 下推到仓储层（P0-18 同款）：回填工具只扫近 N 天时，
+        # 让范围外消息在 SQL 就过滤，避免迭代十几万条历史。
+        return iter_messages(self.qq_plain, only_peers=qq_only, min_time=min_time)
 
     def wechat_messages(self, only_peers: set[str] | None = None,
                         min_time: int | None = None,

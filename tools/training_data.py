@@ -35,9 +35,8 @@ def main() -> int:
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("stats", help="查看样本数量与 P3 门禁进度")
     gate = sub.add_parser("gate", help="检查分类器上线门禁是否通过")
-    gate.add_argument("--target", type=int, default=500, help="真实样本门槛（默认 500）")
-    gate.add_argument("--min-class-ratio", type=float, default=0.10,
-                      help="少数类占比下限（默认 0.10）")
+    gate.add_argument("--target", type=int, default=500, help="判定样本门槛（默认 500）")
+    gate.add_argument("--min-positive", type=int, default=50, help="正样本绝对数门槛（默认 50）")
     sub.add_parser("backfill", help="从 analysis_log 历史判定脱敏回填")
     gen = sub.add_parser("synthetic", help="生成合成样本（仅验证管线，不计门禁）")
     gen.add_argument("--count", type=int, default=500, help="生成条数（默认 500）")
@@ -49,22 +48,26 @@ def main() -> int:
     try:
         if args.command == "stats":
             s = shadow.training_stats(conn)
+            g = training_data.check_gate(conn)
             print("训练样本统计")
-            print(f"  总计     {s['total']}")
-            print(f"  真实     {s['real']}（其中正样本 {s['real_positive']}）")
-            print(f"  合成     {s['synthetic']}（不计入门禁）")
-            print(f"  正/负    {s['positive']} / {s['negative']}")
-            print(f"  来源分布 {s['by_source']}")
-            print(f"  P3 门禁  {s['gate_count']} / {s['gate_target']}，"
-                  f"还差 {s['remaining']} 条真实样本")
+            print(f"  总计          {s['total']}")
+            print(f"  判定样本      {g['judged']}（llm/backfill/feedback，"
+                  f"正 {g['judged_positive']} / 负 {g['judged_negative']}）")
+            print(f"  规则廉价负例  {g['rule_negative']}（不计入门禁）")
+            print(f"  合成          {g['synthetic']}（不计入门禁）")
+            print(f"  来源分布      {s['by_source']}")
+            print(f"  P3 门禁       {g['judged']}/{g['target']} 判定样本，"
+                  f"正样本 {g['judged_positive']}/{g['min_positive']} → "
+                  f"{'通过' if g['passed'] else '未通过'}")
         elif args.command == "gate":
             g = training_data.check_gate(
-                conn, target=args.target, min_class_ratio=args.min_class_ratio)
-            print("分类器上线门禁")
-            print(f"  真实样本    {g['stats']['real']} / {g['target']}"
-                  f"（合成 {g['stats']['synthetic']} 条不计入）")
-            print(f"  正 / 负     {g['real_positive']} / {g['real_negative']}，"
-                  f"少数类占比 {g['class_ratio']:.1%}")
+                conn, target=args.target, min_positive=args.min_positive)
+            print("分类器上线门禁（只认真实判定样本）")
+            print(f"  判定样本    {g['judged']} / {g['target']}（llm/backfill/feedback）")
+            print(f"  正 / 负     {g['judged_positive']} / {g['judged_negative']}，"
+                  f"正样本门槛 {g['min_positive']}")
+            print(f"  不计入      "
+                  f"规则廉价负例 {g['rule_negative']} 条，合成 {g['synthetic']} 条")
             verdict = "通过" if g["passed"] else "未通过"
             print(f"  判定        {verdict}")
             for reason in g["reasons"]:

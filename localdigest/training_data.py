@@ -103,46 +103,64 @@ def backfill_from_analysis_log(conn: sqlite3.Connection) -> int:
     return done
 
 
-def check_gate(conn: sqlite3.Connection, *, target: int = 500,
-               min_class_ratio: float = 0.10) -> dict:
-    """分类器上线门禁：只认真实样本，数量达标且正负比例合理才放行。
+# 只有这些来源算"真实判定样本"：它们经过 LLM/人工确认，是全链漏判风险的最低线。
+# rule 是规则层批量落的廉价负例（刷屏闲聊），synthetic 是合成样本——两者都
+# 不进门禁分母，否则会把分母撑爆、掩盖正样本不足这个真问题。
+JUDGED_SOURCES = ("llm", "backfill", "feedback")
+CHEAP_NEGATIVE_SOURCES = ("rule",)
 
-    合成样本（source=synthetic）永不计数——它只用于跑通训练管线，不能冒充
-    真实判定把门禁"刷"过去。判定结果结构化返回，便于 CLI/GUI/训练脚本共用。
+
+def check_gate(conn: sqlite3.Connection, *, target: int = 500,
+               min_positive: int = 50) -> dict:
+    """分类器上线门禁：只认真实判定样本，数量达标且正样本够多才放行。
+
+    口径（三条独立，互不淹没）：
+    - 判定样本 = source ∈ {llm, backfill, feedback}，数量门槛 ``target``；
+    - 正样本 = 判定样本里 is_notice=1，绝对数门槛 ``min_positive``；
+    - 规则廉价负例（rule）与合成样本（synthetic）**单独列示，不计入门禁**。
+
+    只设正样本绝对数门槛、不设"正负比例"：通知检测天然极端不平衡，
+    硬套 10% 比例会被规则层批量负例带偏，反而放不过真正合格的数据集。
 
     Args:
-        target: 真实样本数门槛，默认 500；小批验证时可临时调低（不放宽比例要求）。
-        min_class_ratio: 正负样本各自占比下限，默认 0.10，防止一边倒。
+        target: 判定样本数门槛，默认 500；小批验证时可临时调低。
+        min_positive: 正样本绝对数门槛，默认 50；小批验证时可临时调低。
 
     Returns:
-        dict: passed / reasons / stats / target / min_class_ratio / real_positive /
-              real_negative / class_ratio。
+        dict: passed / reasons / stats / target / min_positive / judged /
+              judged_positive / judged_negative / rule_negative / synthetic。
     """
     stats = shadow.training_stats(conn, gate_target=target)
-    real = int(stats["real"])
-    real_pos = int(stats["real_positive"])
-    real_neg = real - real_pos
-    ratio = (min(real_pos, real_neg) / real) if real else 0.0
+    by_source = dict(stats.get("by_source") or {})
+    judged = sum(int(by_source.get(s, 0)) for s in JUDGED_SOURCES)
+    rule_negative = sum(int(by_source.get(s, 0)) for s in CHEAP_NEGATIVE_SOURCES)
+    synthetic = int(by_source.get("synthetic", 0))
+
+    # training_stats 的 real_positive 是非合成来源里 is_notice=1 的总数；
+    # rule 样本恒为 is_notice=0，所以它正好等于判定样本里的正样本数。
+    judged_positive = int(stats["real_positive"])
+    judged_negative = max(0, judged - judged_positive)
 
     reasons: list[str] = []
-    if real < target:
-        reasons.append(f"真实样本不足：{real}/{target}")
-    if real == 0:
-        reasons.append("无任何真实样本（仅有合成或空库）")
-    elif ratio < min_class_ratio:
-        reasons.append(
-            f"正负比例失衡：正 {real_pos} / 负 {real_neg}，"
-            f"少数类占比 {ratio:.1%} < {min_class_ratio:.1%}")
+    if judged == 0:
+        reasons.append("无任何真实判定样本（仅有规则负例/合成样本或空库）")
+    else:
+        if judged < target:
+            reasons.append(f"判定样本不足：{judged}/{target}")
+        if judged_positive < min_positive:
+            reasons.append(f"正样本不足：{judged_positive}/{min_positive}")
 
     return {
         "passed": not reasons,
         "reasons": reasons,
         "stats": stats,
         "target": int(target),
-        "min_class_ratio": float(min_class_ratio),
-        "real_positive": real_pos,
-        "real_negative": real_neg,
-        "class_ratio": round(ratio, 4),
+        "min_positive": int(min_positive),
+        "judged": judged,
+        "judged_positive": judged_positive,
+        "judged_negative": judged_negative,
+        "rule_negative": rule_negative,
+        "synthetic": synthetic,
     }
 
 
