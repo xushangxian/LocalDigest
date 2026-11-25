@@ -1,0 +1,183 @@
+"""富化编排：在消息进入 LLM 判定前，把图片/语音/附件转成文本。
+
+统一入口 ``enrich_message(msg, config, llm_cfg=None, on_log=None)``：
+- 按 msg.media_kind 和 config 里的开关分派到 ocr/asr/attachment；
+- 成功 → 返回 text 被替换/追加了富化内容的新 Message；
+- 失败（缺依赖、找不到文件、模型报错）→ 优雅降级，返回**原 msg**，
+  绝不抛异常、绝不中断采集主流程；
+- 开关关闭 → 原样返回，且**不加载任何重依赖**。
+
+config 形如 {"ocr_enabled": bool, "asr_enabled": bool, "attachment_enabled": bool}。
+下游 LLM/待办/GUI 完全不用改——它们只看到 msg.text。
+
+日志：``on_log`` 是可可选的 ``Callable[[str], None]``（运行日志回调）。每一条
+富化消息都会打出「识别到媒体 → 定位文件 → 调用能力 → 成功/降级原因」的
+完整链路，供调试阶段逐步核对；不传回调时完全静默（兼容纯单测）。
+"""
+from __future__ import annotations
+
+import time
+from dataclasses import replace
+from typing import Callable
+
+from localdigest.core.parsers.messages import Message
+from localdigest.media import ocr as _ocr
+from localdigest.media import asr as _asr
+from localdigest.media import attachment as _att
+from localdigest.media import media_locator as _locator
+from localdigest.media import wechat_voice as _wx_voice
+
+
+def availability() -> dict:
+    """三项能力的依赖可用性，供设置页显示。不触发模型加载。"""
+    return {
+        "ocr": _ocr.available(),
+        "asr": _asr.available(),
+        "attachment": True,   # 解析库为轻依赖，装了 requirements 即可用
+        "asr_verified": True,  # 真实 QQ（Ptt/*.amr）与微信（media_N.plain VoiceInfo）语音均已验证 SILK_V3 转写链路
+    }
+
+
+def _append_rich_text(msg: Message, rich: str) -> Message:
+    """把富化文本并入 msg.text：有原文本则追加，否则替换占位。"""
+    rich = (rich or "").strip()
+    if not rich:
+        return msg
+    base = (msg.text or "").strip()
+    if base and not base.startswith("["):
+        return replace(msg, text=f"{base}\n[附件/媒体摘要] {rich}")
+    return replace(msg, text=rich)
+
+
+def _tag(msg: Message) -> str:
+    """日志前缀：消息 id + 发送者，便于和 LLM 判定日志按 msg_id 对齐。"""
+    who = msg.sender_nick or msg.sender_uid or "?"
+    return f"[富化 msg#{msg.msg_id} {who}]"
+
+
+def enrich_message(msg: Message, config: dict, llm_cfg: dict | None = None,
+                   on_log: Callable[[str], None] | None = None) -> Message:
+    """按开关富化一条消息。任何失败都降级返回原 msg，并把原因写进日志。"""
+    emit = on_log or (lambda _m: None)
+    config = config or {}
+    kind = msg.media_kind
+    tag = _tag(msg)
+
+    # 文本消息：没有媒体可富化，静默返回（避免每条普通消息刷屏）
+    if not kind:
+        return msg
+
+    emit(f"{tag} 识别到媒体类型={kind} md5={msg.media_md5 or '(无)'} name={msg.media_name or '(无)'}")
+
+    try:
+        if kind == "image":
+            if not config.get("ocr_enabled"):
+                emit(f"{tag} 图片 OCR 开关关闭 → 跳过，保留占位文本")
+                return msg
+            # 钉钉图片消息自带本地缓存路径（blurredPath），优先直接用；
+            # QQ/微信仍按 md5 扫缓存目录。
+            from pathlib import Path
+            path = None
+            raw_path = getattr(msg, "media_path", "") or ""
+            if raw_path and Path(raw_path).is_file():
+                path = Path(raw_path)
+            if path is None:
+                path = _locator.find_media(msg.media_md5, "image")
+            if path is None:
+                emit(f"{tag} 图片缓存未命中（md5={msg.media_md5}）→ 降级用占位文本")
+                return msg
+            emit(f"{tag} 命中本地图片 {path}")
+            t0 = time.monotonic()
+            rich = _ocr.image_to_text(path)
+            emit(f"{tag} 图片 OCR 完成（{time.monotonic() - t0:.2f}s，{len(rich or '')} 字）：{(rich or '')[:120]}")
+            return _append_rich_text(msg, rich)
+
+        if kind == "inline_image":
+            # 钉钉富文本内嵌图（名单/表格）：本体只有 authMediaId、附件路径全空，
+            # 缓存又随时被钉钉删除 → 按图片尺寸查解密时留存的 OCR 快照。
+            if not config.get("ocr_enabled"):
+                emit(f"{tag} 内嵌图 OCR 开关关闭 → 跳过")
+                return msg
+            from localdigest.media import dt_media_snapshot as _snap
+            cands = _snap.find_by_size(getattr(msg, "inline_w", 0),
+                                       getattr(msg, "inline_h", 0))
+            best = _snap.find_name_list(cands) or (cands[0] if cands else None)
+            if not best or not best.get("ocr_text"):
+                # 兜底：快照还没抓到时，直接按尺寸去钉钉缓存即时 OCR 一次
+                best = _snap.find_in_cache_by_size(getattr(msg, "inline_w", 0),
+                                                   getattr(msg, "inline_h", 0))
+                if best and best.get("ocr_text"):
+                    emit(f"{tag} 内嵌图命中钉钉缓存即时 OCR"
+                         f"（尺寸={msg.inline_w}x{msg.inline_h}，{len(best['ocr_text'])} 字）")
+                else:
+                    emit(f"{tag} 内嵌图 OCR 快照与缓存均未命中"
+                         f"（尺寸={msg.inline_w}x{msg.inline_h}）→ 保留占位文本")
+                    return msg
+            emit(f"{tag} 命中内嵌图 OCR 快照（尺寸={msg.inline_w}x{msg.inline_h}，"
+                 f"{len(best['ocr_text'])} 字）")
+            rich = "[名单/图片文字识别]\n" + best["ocr_text"]
+            # 把快照路径挂到 msg 上，供名单匹配与审计
+            return replace(_append_rich_text(msg, rich),
+                           media_path=best.get("snapshot_path") or "")
+
+        if kind == "file":
+            if not config.get("attachment_enabled"):
+                emit(f"{tag} 附件摘要开关关闭 → 跳过，保留占位文本")
+                return msg
+            path = _locator.find_media(msg.media_md5, "file")
+            if path is None:
+                emit(f"{tag} 附件缓存未命中（md5={msg.media_md5}）→ 降级用占位文本")
+                return msg
+            emit(f"{tag} 命中本地附件 {path}")
+            t0 = time.monotonic()
+            rich = _att.file_to_summary(path, llm_cfg=llm_cfg)
+            emit(f"{tag} 附件摘要完成（{time.monotonic() - t0:.2f}s，{len(rich or '')} 字）：{(rich or '')[:120]}")
+            return _append_rich_text(msg, rich)
+
+        if kind == "audio":
+            if not config.get("asr_enabled"):
+                emit(f"{tag} 语音转写开关关闭 → 跳过，保留占位文本")
+                return msg
+            path = _locator.find_media(msg.media_md5, "audio")
+            if path is None:
+                emit(f"{tag} 语音缓存未命中（md5={msg.media_md5}）→ 降级用占位文本")
+                return msg
+            model_size = config.get("asr_model_size") or "small"
+            emit(f"{tag} 命中本地语音 {path}，模型={model_size}")
+            t0 = time.monotonic()
+            rich = _asr.audio_to_text(path, model_size=model_size)
+            emit(f"{tag} 语音转写完成（{time.monotonic() - t0:.2f}s，{len(rich or '')} 字）：{(rich or '')[:120]}")
+            return _append_rich_text(msg, rich)
+
+        if kind == "video":
+            emit(f"{tag} 视频消息暂不做转写 → 保留占位文本")
+            return msg
+
+        if kind == "wechat_audio":
+            # 微信语音本体在 media_N.plain 的 VoiceInfo BLOB（server_id 存在 media_md5）。
+            if not config.get("asr_enabled"):
+                emit(f"{tag} 微信语音转写开关关闭 → 跳过，保留占位文本")
+                return msg
+            from localdigest import accounts
+            plain_dir = accounts.wechat_plain_for_reading()
+            svr_id = msg.media_md5
+            voice = _wx_voice.get_voice_data(svr_id, plain_dir)
+            if voice is None:
+                emit(f"{tag} 微信语音缓存未命中（server_id={svr_id or '(无)'}，"
+                     f"该语音可能未在本机播放过）→ 降级用占位文本")
+                return msg
+            model_size = config.get("asr_model_size") or "small"
+            emit(f"{tag} 命中微信语音 BLOB（{len(voice)} 字节，server_id={svr_id}，模型={model_size}）")
+            t0 = time.monotonic()
+            rich = _asr.audio_bytes_to_text(voice, ".silk", model_size=model_size)
+            emit(f"{tag} 微信语音转写完成（{time.monotonic() - t0:.2f}s，{len(rich or '')} 字）：{(rich or '')[:120]}")
+            return _append_rich_text(msg, rich)
+
+        if kind == "wechat_media":
+            emit(f"{tag} 微信媒体无 md5，无法定位缓存 → 保留占位文本")
+            return msg
+    except Exception as e:  # noqa: BLE001 —— 统一降级，绝不影响采集；但必须留下原因
+        emit(f"{tag} 富化失败（{type(e).__name__}: {e}）→ 降级用原文")
+        return msg
+
+    return msg

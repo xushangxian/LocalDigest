@@ -1,0 +1,41 @@
+module LocalDigestQml
+
+singleton DesignTokens 1.0 DesignTokens.qml
+singleton Theme 1.0 Theme.qml
+EThemeBridge 1.0 EThemeBridge.qml
+
+# LocalDigest 2.0 公共组件
+AppButton 1.0 AppButton.qml
+AppInput 1.0 AppInput.qml
+AppSearchInput 1.0 AppSearchInput.qml
+AppSelect 1.0 AppSelect.qml
+AppCheckbox 1.0 AppCheckbox.qml
+AppTaskCard 1.0 AppTaskCard.qml
+AppDialog 1.0 AppDialog.qml
+AppDropdownMenu 1.0 AppDropdownMenu.qml
+AppSidebar 1.0 AppSidebar.qml
+AppEmptyState 1.0 AppEmptyState.qml
+AppBadge 1.0 AppBadge.qml
+AppIcon 1.0 AppIcon.qml
+AppIconButton 1.0 AppIconButton.qml
+AppPageHeader 1.0 AppPageHeader.qml
+AppTextArea 1.0 AppTextArea.qml
+TaskItem 1.0 TaskItem.qml
+CalendarDayCell 1.0 CalendarDayCell.qml
+ApprovalStatusBadge 1.0 ApprovalStatusBadge.qml
+ApprovalDetailPanel 1.0 ApprovalDetailPanel.qml
+
+PressButton 1.0 PressButton.qml
+SearchField 1.0 SearchField.qml
+TodoCard 1.0 TodoCard.qml
+EditSheet 1.0 EditSheet.qml
+TodosView 1.0 TodosView.qml
+ApprovalCard 1.0 ApprovalCard.qml
+ApprovalView 1.0 ApprovalView.qml
+CalendarView 1.0 CalendarView.qml
+SettingsGroup 1.0 SettingsGroup.qml
+FormField 1.0 FormField.qml
+Toggle 1.0 Toggle.qml
+SettingsView 1.0 SettingsView.qml
+AIDebugView 1.0 AIDebugView.qml
+RunlogView 1.0 RunlogView.qml

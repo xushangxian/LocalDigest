@@ -1,0 +1,222 @@
+"""消息台账：身份去重 + 内容版本 + 处理状态。
+
+表建在应用自己的库（默认 ``data/digest.sqlite3``，**不是** QQ 库）：
+  processed_messages —— 按 message_key 去重；content_hash 变化则把 state 重置回 pending
+  scan_progress      —— 记录最近一次扫描的结果（耗时/条数），供后续观测
+"""
+
+from __future__ import annotations
+
+import hashlib
+import sqlite3
+import time
+from datetime import datetime, timezone
+
+from localdigest.core.messages import Message
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS processed_messages (
+    message_key  TEXT PRIMARY KEY,
+    table_name   TEXT NOT NULL,
+    peer         TEXT NOT NULL,
+    msg_id       INTEGER NOT NULL,
+    content_hash TEXT NOT NULL,
+    content_key  TEXT,
+    state        TEXT NOT NULL DEFAULT 'pending',  -- pending / analyzed
+    observed_at  TEXT NOT NULL,
+    processed_at TEXT,
+    account      TEXT DEFAULT '',
+    enrich_sig   TEXT DEFAULT '',      -- 上次成功记录时的富化能力指纹（仅媒体消息）
+    fail_count   INTEGER DEFAULT 0,    -- 连续判定失败次数（指数退避用）
+    retry_after  REAL DEFAULT 0        -- 早于此 unix 时间戳不再重试
+);
+CREATE TABLE IF NOT EXISTS scan_progress (
+    id           INTEGER PRIMARY KEY CHECK (id = 1),
+    last_msg_id  INTEGER NOT NULL DEFAULT 0,
+    found        INTEGER NOT NULL DEFAULT 0,
+    new          INTEGER NOT NULL DEFAULT 0,
+    last_scan_at TEXT NOT NULL
+);
+"""
+
+
+def _now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _acct() -> str:
+    from localdigest.account_context import get_account
+    return get_account()
+
+
+def content_hash(msg: Message, media_signature: str = "") -> str:
+    """正文（含元素类型）的 SHA-256，不含时间等易变字段。
+
+    按账号隔离时加账号前缀：两个账号里同一条群号/消息也会得到不同哈希，
+    这样「删除即屏蔽」「正文去重」不会跨账号误伤。
+
+    ``media_signature`` 参数保留仅为兼容旧调用方（如 LLM 侧 request_hash），
+    **不再参与哈希计算**。富化能力指纹改由 ``ProcessingStore.record`` 作为独立
+    字段 ``enrich_sig`` 记录：只在指纹真正变化时触发**一次**重判，并立即把新
+    指纹写回台账；若仍把它拼进每轮重算的哈希，一旦某轮走的是不带指纹的路径
+    （旧入口 ``run_pipeline``），哈希就会在两个值间反复横跳，同一条媒体消息
+    每轮都被判为 ``changed``，形成「审批项出现→消失→重判→再送入」的循环。
+    """
+    payload = f"{_acct()}|{msg.table}|{msg.elem_type}|{msg.text}"
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def message_key(msg: Message) -> str:
+    """消息身份 = SHA-256(账号 + 表 + 会话 + msg_id)。"""
+    payload = f"{_acct()}|{msg.table}|{msg.peer}|{msg.msg_id}".encode("utf-8")
+    return hashlib.sha256(payload).hexdigest()
+
+
+def content_key(msg: Message) -> str:
+    """正文身份 = SHA-256(账号 + 归一化正文)。
+
+    同一个群里同一条通知可能以多条消息存在（重复转发、测试数据、多个 msg_id），
+    只按 message_key 去重会把它们各分析一遍、各建一套待办。用正文身份做第二层
+    去重：只要同账号下这段正文已经处理过，就不再重复分析。
+    """
+    text = " ".join((msg.text or "").split())
+    if len(text) < 4:
+        return ""
+    return hashlib.sha256(f"{_acct()}|{text}".encode("utf-8")).hexdigest()
+
+
+class ProcessingStore:
+    """同步 SQLite 台账（与本项目其余模块一致，用标准 sqlite3，不引 aiosqlite）。"""
+
+    def __init__(self, db_path: str = "data/digest.sqlite3"):
+        self.conn = sqlite3.connect(db_path)
+        self.conn.row_factory = sqlite3.Row
+        self.conn.executescript(SCHEMA)
+        for stmt in (
+            "ALTER TABLE processed_messages ADD COLUMN account TEXT DEFAULT ''",
+            "ALTER TABLE processed_messages ADD COLUMN content_key TEXT",
+            "ALTER TABLE processed_messages ADD COLUMN enrich_sig TEXT DEFAULT ''",
+            "ALTER TABLE processed_messages ADD COLUMN fail_count INTEGER DEFAULT 0",
+            "ALTER TABLE processed_messages ADD COLUMN retry_after REAL DEFAULT 0",
+        ):
+            try:
+                self.conn.execute(stmt)
+            except sqlite3.OperationalError:
+                pass  # 列已存在（新库直接由 SCHEMA 创建）
+        try:
+            self.conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_processed_content "
+                "ON processed_messages(content_key, state)")
+        except sqlite3.OperationalError:
+            pass
+        self.conn.commit()
+
+    def close(self) -> None:
+        self.conn.close()
+
+    def _account(self) -> str:
+        from localdigest.core.messages import get_account
+        return get_account()
+
+    def record(self, msg: Message, media_signature: str = "") -> str:
+        """记录一条消息，返回 ``new`` / ``changed`` / ``pending`` / ``unchanged``。
+
+        - ``new``      ：首次见到，插入台账，state=pending
+        - ``changed``  ：正文变了，或媒体富化能力指纹变了 → 重置 state=pending
+        - ``pending``  ：内容未变但仍处 pending，且已过失败退避期 → 要重试
+        - ``unchanged``：已分析且内容/指纹未变，或仍在退避期 → 跳过
+
+        指纹收敛：调用方显式传入非空 ``media_signature`` 且媒体消息指纹发生变化
+        时才触发**一次**重判，并把新指纹写回 ``enrich_sig``；之后每轮指纹相同即
+        稳定为 ``unchanged``。调用方不传指纹（空串，旧入口 ``run_pipeline``）时
+        视为「未知」，既不触发重判也不覆盖已记录指纹，避免两套入口交替调用导致
+        哈希横跳、同一条媒体消息每轮都被判 changed 的循环。
+        """
+        key = message_key(msg)
+        ch = content_hash(msg)                       # 纯正文哈希，不含指纹
+        ck = content_key(msg)
+        is_media = bool(getattr(msg, "media_kind", ""))
+        sig = media_signature if is_media else ""
+        old = self.conn.execute(
+            "SELECT content_hash, state, enrich_sig, retry_after FROM processed_messages "
+            "WHERE message_key=?", (key,)
+        ).fetchone()
+
+        if old is None:
+            # 同账号下这段正文已经分析过（另一个 msg_id / 重复消息）→ 直接跳过
+            if ck and self.conn.execute(
+                    "SELECT 1 FROM processed_messages WHERE content_key=? "
+                    "AND state='analyzed' LIMIT 1", (ck,)).fetchone():
+                return "unchanged"
+            self.conn.execute(
+                "INSERT INTO processed_messages"
+                "(message_key, table_name, peer, msg_id, content_hash, content_key, "
+                "state, observed_at, account, enrich_sig) "
+                "VALUES (?,?,?,?,?,?,'pending',?,?,?)",
+                (key, msg.table, msg.peer, msg.msg_id, ch, ck,
+                 _now_iso(), self._account(), sig),
+            )
+            self.conn.commit()
+            return "new"
+
+        sig_changed = bool(sig) and (old["enrich_sig"] or "") != sig
+        if old["content_hash"] != ch or sig_changed:
+            self.conn.execute(
+                "UPDATE processed_messages SET content_hash=?, enrich_sig=?, state='pending', "
+                "fail_count=0, retry_after=0, observed_at=? WHERE message_key=?",
+                (ch, sig if sig else (old["enrich_sig"] or ""), _now_iso(), key),
+            )
+            self.conn.commit()
+            return "changed"
+
+        if old["state"] == "pending":
+            # 失败退避：还没到重试时间就本轮跳过，避免 LLM 超时后每轮立刻重跑
+            if (old["retry_after"] or 0) > time.time():
+                return "unchanged"
+            return "pending"
+
+        return "unchanged"
+
+    def mark_analyzed(self, msg: Message) -> None:
+        key = message_key(msg)
+        self.conn.execute(
+            "UPDATE processed_messages SET state='analyzed', processed_at=?, "
+            "fail_count=0, retry_after=0 WHERE message_key=?",
+            (_now_iso(), key),
+        )
+        self.conn.commit()
+
+    def mark_failed(self, msg: Message, base_delay: float = 60.0,
+                    max_delay: float = 600.0) -> None:
+        """判定/写库失败：不丢消息，但按指数退避推迟下一次重试。
+
+        失败次数越多，间隔越长（base_delay * 2^(n-1)，封顶 max_delay），避免
+        LLM 超时等暂时性故障让同一条消息每轮扫描都被重新富化 + 重新送入审批。
+        """
+        key = message_key(msg)
+        row = self.conn.execute(
+            "SELECT fail_count FROM processed_messages WHERE message_key=?", (key,)
+        ).fetchone()
+        n = int(row["fail_count"]) + 1 if row and row["fail_count"] is not None else 1
+        delay = min(base_delay * (2 ** min(n - 1, 20)), max_delay)
+        self.conn.execute(
+            "UPDATE processed_messages SET state='pending', fail_count=?, retry_after=? "
+            "WHERE message_key=?",
+            (n, time.time() + delay, key),
+        )
+        self.conn.commit()
+
+    def pending_count(self) -> int:
+        return self.conn.execute(
+            "SELECT count(*) FROM processed_messages WHERE state='pending'"
+        ).fetchone()[0]
+
+    def record_scan(self, last_msg_id: int, found: int, new: int) -> None:
+        self.conn.execute(
+            "INSERT INTO scan_progress(id, last_msg_id, found, new, last_scan_at) "
+            "VALUES (1,?,?,?,?) "
+            "ON CONFLICT(id) DO UPDATE SET last_msg_id=excluded.last_msg_id, "
+            "found=excluded.found, new=excluded.new, last_scan_at=excluded.last_scan_at",
+            (last_msg_id, found, new, _now_iso()),
+        )
+        self.conn.commit()

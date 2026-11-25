@@ -1,0 +1,19 @@
+"""运行日志端口：GUI 只读增量，不关心环形缓冲实现。"""
+
+from __future__ import annotations
+
+from typing import Protocol
+
+
+class RunLogSink(Protocol):
+    def log(self, message: str) -> None: ...
+
+    def warn(self, message: str) -> None: ...
+
+    def error(self, message: str) -> None: ...
+
+    def current_seq(self) -> int: ...
+
+    def since(self, seq: int) -> tuple[list[str], int]: ...
+
+    def tail(self, n: int = 300) -> list[str]: ...
