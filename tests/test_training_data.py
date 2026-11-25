@@ -77,3 +77,39 @@ def test_stats_on_missing_table_returns_zero():
     c = sqlite3.connect(":memory:")
     s = shadow.training_stats(c)
     assert s["total"] == 0 and s["remaining"] == 500
+
+
+def test_gate_rejects_unbalanced_and_short_of_target():
+    c = _conn()
+    # 只有 2 条真实 + 500 条合成，合成绝不能把门禁刷过
+    _log(c, "m1", 1, "明天开会")
+    _log(c, "m2", 0, "收到")
+    training_data.backfill_from_analysis_log(c)
+    training_data.generate_synthetic(c, 500)
+    g = training_data.check_gate(c)
+    assert g["passed"] is False
+    assert any("真实样本不足" in r for r in g["reasons"])
+    assert g["real_positive"] == 1 and g["real_negative"] == 1
+    assert g["class_ratio"] == 0.5, "合成样本不得改变真实样本的正负口径"
+
+
+def test_gate_passes_with_small_target_and_balanced_classes():
+    c = _conn()
+    _log(c, "m1", 1, "明天开会")
+    _log(c, "m2", 0, "收到")
+    training_data.backfill_from_analysis_log(c)
+    g = training_data.check_gate(c, target=2)
+    assert g["passed"] is True
+    assert g["reasons"] == []
+    assert g["target"] == 2
+
+
+def test_gate_rejects_one_sided_real_samples():
+    c = _conn()
+    for i in range(5):
+        _log(c, f"m{i}", 1, "明天开会")
+    training_data.backfill_from_analysis_log(c)
+    g = training_data.check_gate(c, target=3)
+    assert g["passed"] is False
+    assert any("正负比例失衡" in r for r in g["reasons"])
+    assert g["real_negative"] == 0

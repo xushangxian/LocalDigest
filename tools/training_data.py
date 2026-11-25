@@ -2,6 +2,7 @@
 
 用法（项目根目录执行）：
     .venv/Scripts/python.exe tools/training_data.py stats
+    .venv/Scripts/python.exe tools/training_data.py gate [--target 500]
     .venv/Scripts/python.exe tools/training_data.py backfill
     .venv/Scripts/python.exe tools/training_data.py synthetic --count 500
     .venv/Scripts/python.exe tools/training_data.py clear-synthetic
@@ -33,6 +34,10 @@ def main() -> int:
                         help="SQLite 库路径（默认 data/digest.sqlite3）")
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("stats", help="查看样本数量与 P3 门禁进度")
+    gate = sub.add_parser("gate", help="检查分类器上线门禁是否通过")
+    gate.add_argument("--target", type=int, default=500, help="真实样本门槛（默认 500）")
+    gate.add_argument("--min-class-ratio", type=float, default=0.10,
+                      help="少数类占比下限（默认 0.10）")
     sub.add_parser("backfill", help="从 analysis_log 历史判定脱敏回填")
     gen = sub.add_parser("synthetic", help="生成合成样本（仅验证管线，不计门禁）")
     gen.add_argument("--count", type=int, default=500, help="生成条数（默认 500）")
@@ -52,6 +57,18 @@ def main() -> int:
             print(f"  来源分布 {s['by_source']}")
             print(f"  P3 门禁  {s['gate_count']} / {s['gate_target']}，"
                   f"还差 {s['remaining']} 条真实样本")
+        elif args.command == "gate":
+            g = training_data.check_gate(
+                conn, target=args.target, min_class_ratio=args.min_class_ratio)
+            print("分类器上线门禁")
+            print(f"  真实样本    {g['stats']['real']} / {g['target']}"
+                  f"（合成 {g['stats']['synthetic']} 条不计入）")
+            print(f"  正 / 负     {g['real_positive']} / {g['real_negative']}，"
+                  f"少数类占比 {g['class_ratio']:.1%}")
+            verdict = "通过" if g["passed"] else "未通过"
+            print(f"  判定        {verdict}")
+            for reason in g["reasons"]:
+                print(f"    - {reason}")
         elif args.command == "backfill":
             n = training_data.backfill_from_analysis_log(conn)
             s = shadow.training_stats(conn)

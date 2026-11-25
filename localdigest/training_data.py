@@ -103,6 +103,49 @@ def backfill_from_analysis_log(conn: sqlite3.Connection) -> int:
     return done
 
 
+def check_gate(conn: sqlite3.Connection, *, target: int = 500,
+               min_class_ratio: float = 0.10) -> dict:
+    """分类器上线门禁：只认真实样本，数量达标且正负比例合理才放行。
+
+    合成样本（source=synthetic）永不计数——它只用于跑通训练管线，不能冒充
+    真实判定把门禁"刷"过去。判定结果结构化返回，便于 CLI/GUI/训练脚本共用。
+
+    Args:
+        target: 真实样本数门槛，默认 500；小批验证时可临时调低（不放宽比例要求）。
+        min_class_ratio: 正负样本各自占比下限，默认 0.10，防止一边倒。
+
+    Returns:
+        dict: passed / reasons / stats / target / min_class_ratio / real_positive /
+              real_negative / class_ratio。
+    """
+    stats = shadow.training_stats(conn, gate_target=target)
+    real = int(stats["real"])
+    real_pos = int(stats["real_positive"])
+    real_neg = real - real_pos
+    ratio = (min(real_pos, real_neg) / real) if real else 0.0
+
+    reasons: list[str] = []
+    if real < target:
+        reasons.append(f"真实样本不足：{real}/{target}")
+    if real == 0:
+        reasons.append("无任何真实样本（仅有合成或空库）")
+    elif ratio < min_class_ratio:
+        reasons.append(
+            f"正负比例失衡：正 {real_pos} / 负 {real_neg}，"
+            f"少数类占比 {ratio:.1%} < {min_class_ratio:.1%}")
+
+    return {
+        "passed": not reasons,
+        "reasons": reasons,
+        "stats": stats,
+        "target": int(target),
+        "min_class_ratio": float(min_class_ratio),
+        "real_positive": real_pos,
+        "real_negative": real_neg,
+        "class_ratio": round(ratio, 4),
+    }
+
+
 def clear_synthetic(conn: sqlite3.Connection) -> int:
     """删除全部合成样本，返回删除条数。"""
     try:
