@@ -55,6 +55,30 @@ def is_ack_only(text: str) -> bool:
     return bool(ACK_RE.match(t))
 
 
+def should_drop_short_result(text: str) -> bool:
+    """P0-8：判定 LLM 已抽取结果的短原文是否应被"过短"规则丢弃。
+
+    旧逻辑（pipeline.py 内联）白名单只有 5 个词，「周六开会」「周四培训」
+    这类真实短通知被误杀。改为复用 EVENT_WORDS 全量事项词白名单：
+    只要短文本命中任一事项词或有相对/绝对时间词，就保留抽取结果。
+
+    注意：此函数只用于**后置**校验 LLM 抽取结果，不负责前置拦截；
+    前置拦截接龙由 is_ack_only 承担，P2 会把过短过滤真正前移到规则层。
+    """
+    t = (text or "").strip()
+    if not t:
+        return True
+    if len(t) > 4:
+        return False
+    # 命中任一事项词（会议/开会/培训/考试/报名/缴费/截止…）→ 真通知，保留
+    if any(w in t for w in EVENT_WORDS):
+        return False
+    # 有明确时间表达（明天/周五/3点/9月1日）也可能是真通知，保留
+    if DATE_RE.search(t) or REL_RE.search(t) or TIME_RE.search(t):
+        return False
+    return True
+
+
 def looks_notifiable(text: str) -> bool:
     text = (text or "").strip()
     if not text or len(text) > 500:

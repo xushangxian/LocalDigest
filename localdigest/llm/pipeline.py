@@ -258,7 +258,7 @@ def _analyze_once(backend: LLMBackend, msg: Message, group_name: str,
                   history_titles: list[str] | None = None,
                   my_identity: dict | None = None) -> list[dict]:
     from localdigest import runlog
-    from localdigest.llm.fallback import is_ack_only
+    from localdigest.llm.fallback import is_ack_only, should_drop_short_result
 
     # 「1」「收到」「OK」这类接龙：直接判非通知，不调模型
     if is_ack_only(msg.text):
@@ -311,10 +311,11 @@ def _analyze_once(backend: LLMBackend, msg: Message, group_name: str,
     # 规则时间融合：用确定性解析器覆盖/校验模型算出的 due_at
     if items:
         items = fuse_rule_time(items, msg.text, when_dt)
-    # 过短消息（≤4 字）模型容易凭空补出「考试报名」之类内容 → 一律不认
-    if items and len(msg.text.strip()) <= 4 and not any(
-            w in msg.text for w in ("作业", "考试", "会议", "报名", "缴费")):
-        runlog.log(f"AI 丢弃 [msg#{msg.msg_id} {group_name}]：消息过短且无事项词（{msg.text[:20]}）")
+    # P0-8：过短消息（≤4 字）模型容易凭空补出内容 → 但白名单过大漏杀真通知。
+    # 改用 fallback.should_drop_short_result（复用 EVENT_WORDS + 时间词），
+    # 「周六开会」「周四培训」等短通知可进审批，纯闲聊「去哪玩」仍丢弃。
+    if items and should_drop_short_result(msg.text):
+        runlog.log(f"AI 丢弃 [msg#{msg.msg_id} {group_name}]：消息过短且无事项/时间词（{msg.text[:20]}）")
         items = []
     sender = msg.sender_nick or msg.sender_uid or "?"
     titles = "；".join((it.get("title") or "（无标题）") for it in items) or "无通知"
