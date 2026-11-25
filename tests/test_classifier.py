@@ -201,3 +201,16 @@ def test_calibrate_respects_recall():
     assert 0 < t <= 0.1, f"阈值应保守且不为 0，实际 {t}"
     dropped_pos = sum(1 for p, lab in zip(probs, y) if lab == 1 and p < t)
     assert dropped_pos <= 0, "95% 召回下 10 个正样本一个都不能丢"
+
+
+def test_verify_drop_zone_reports_recall_and_drop_rate():
+    """独立验证：丢弃区召回=送LLM正样本/全部正样本，丢弃率=丢弃负样本/全部负样本。"""
+    from tools.train_classifier import verify_drop_zone
+    # 4 正 6 负，阈值 0.15：正样本误丢 1 条(0.1)，负样本丢弃 2 条(0.05/0.1)
+    y = [1, 1, 1, 1, 0, 0, 0, 0, 0, 0]
+    probs = [0.5, 0.6, 0.7, 0.1, 0.05, 0.1, 0.2, 0.3, 0.5, 0.9]
+    v = verify_drop_zone(y, probs, 0.15)
+    assert v["n_pos"] == 4 and v["n_neg"] == 6
+    assert v["dropped_pos"] == 1 and v["kept_pos"] == 3
+    assert v["drop_zone_recall"] == 0.75
+    assert v["dropped_neg"] == 2 and v["neg_drop_rate"] == round(2 / 6, 4)

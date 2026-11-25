@@ -10,8 +10,11 @@
 带偏成「什么都判负」，后者只用于验证管线、冒充不得上线。
 
 上线门禁：先跑 check_gate；未通过直接拒绝（除非 --skip-gate，仅供调试）。
-阈值校准：在测试集上找满足「正样本召回 ≥ target_recall」的最高 drop_below，
-          宁可少丢（保守），绝不为了省 token 牺牲召回。
+三段切分：训练 / 校准 / 独立验证（≈50/25/25）。阈值只在校准集上选，绝不
+          接触验证集，避免「既选阈值又当验证」的乐观偏差。
+阈值校准：在校准集上找满足「正样本召回 ≥ target_recall」的最高 drop_below，
+          宁可少丢（保守），绝不为了省 token 牺牲召回；再在独立验证集上核实
+          丢弃区召回（送 LLM 的正样本占比）与负样本丢弃率，结果写入 meta。
 产物：models/notice_classifier.joblib（Pipeline）+ notice_classifier.meta.json。
 
 依赖：scikit-learn、joblib（未安装会给出明确提示，不静默失败）。
@@ -95,6 +98,34 @@ def calibrate_drop_below(y_true, probs, target_recall: float) -> float:
     return round(best, 3)
 
 
+def verify_drop_zone(y_true, probs, threshold) -> dict:
+    """在**未参与阈值选择**的独立验证集上核实丢弃区效果。
+
+    「丢弃区召回」= 送 LLM 的正样本 / 全部正样本，即没有被分类器误丢的
+    通知比例——这是 P4 上线安全的核心指标（丢弃区绝不误丢通知）。
+    「负样本丢弃率」= 被丢弃的负样本 / 全部负样本，衡量省 token 的效果。
+    """
+    import numpy as np
+    y = np.asarray(y_true)
+    scores = np.asarray(probs)
+    pos, neg = y == 1, y == 0
+    dropped = scores < threshold
+    n_pos, n_neg = int(pos.sum()), int(neg.sum())
+    dropped_pos = int((dropped & pos).sum())
+    dropped_neg = int((dropped & neg).sum())
+    kept_pos = n_pos - dropped_pos
+    return {
+        "threshold": round(float(threshold), 3),
+        "n_pos": n_pos,
+        "n_neg": n_neg,
+        "kept_pos": kept_pos,
+        "dropped_pos": dropped_pos,
+        "dropped_neg": dropped_neg,
+        "drop_zone_recall": round(kept_pos / n_pos, 4) if n_pos else 1.0,
+        "neg_drop_rate": round(dropped_neg / n_neg, 4) if n_neg else 0.0,
+    }
+
+
 def evaluate_and_report(model, texts_test, y_test) -> dict:
     from sklearn.metrics import (accuracy_score, classification_report,
                                  confusion_matrix, precision_recall_fscore_support)
@@ -169,27 +200,48 @@ def main() -> int:
         conn.close()
 
     from sklearn.model_selection import train_test_split
-    texts_tr, texts_te, y_tr, y_te = train_test_split(
+    # 三段切分：训练 / 校准(选阈值) / 独立验证(只核实，不参与任何选择)。
+    # 若在同一批数据上既选阈值又当验证，会有乐观偏差；这里刻意隔离校准与验证集。
+    texts_trcal, texts_te, y_trcal, y_te = train_test_split(
         texts, labels, test_size=args.test_ratio, random_state=42,
         stratify=labels)
-    print(f"切分：训练 {len(y_tr)} / 测试 {len(y_te)}")
+    cal_fraction = 0.5  # 剩余部分的一半作校准 → train/cal/test ≈ 50/25/25
+    texts_tr, texts_cal, y_tr, y_cal = train_test_split(
+        texts_trcal, y_trcal, test_size=cal_fraction, random_state=42,
+        stratify=y_trcal)
+    print(f"切分：训练 {len(y_tr)} / 校准 {len(y_cal)} / 独立验证 {len(y_te)}"
+          "（阈值只用校准集选，验证集不参与）")
 
     model = build_pipeline()
     model.fit(texts_tr, y_tr)
     report, probs_test = evaluate_and_report(model, texts_te, y_te)
 
-    drop_below = calibrate_drop_below(y_te, probs_test, args.target_recall)
-    print(f"阈值校准（目标召回 ≥{args.target_recall:.0%}）："
+    probs_cal = model.predict_proba(texts_cal)[:, 1]
+    drop_below = calibrate_drop_below(y_cal, probs_cal, args.target_recall)
+    print(f"阈值校准（校准集，目标召回 ≥{args.target_recall:.0%}）："
           f"drop_below={drop_below}（低于此值直接丢弃，不送 LLM）")
+
+    # 独立验证集上核实丢弃区真实效果——这是 P4 上线安全的硬指标。
+    drop_verify = verify_drop_zone(y_te, probs_test, drop_below)
+    zone_ok = drop_verify["drop_zone_recall"] >= args.target_recall
+    print(f"丢弃区独立验证（验证集 {len(y_te)} 条，阈值未参与此集选择）：")
+    print(f"  丢弃区召回    {drop_verify['drop_zone_recall']:.1%}  "
+          f"（送 LLM 正样本 {drop_verify['kept_pos']}/{drop_verify['n_pos']}，"
+          f"误丢 {drop_verify['dropped_pos']}）"
+          f"  {'✅ 达标' if zone_ok else '❌ 未达标'}")
+    print(f"  负样本丢弃率  {drop_verify['neg_drop_rate']:.1%}  "
+          f"（{drop_verify['dropped_neg']}/{drop_verify['n_neg']} 条闲聊不送 LLM）")
+    if not zone_ok:
+        print(f"[警告] 独立验证集丢弃区召回 {drop_verify['drop_zone_recall']:.1%} "
+              f"< 目标 {args.target_recall:.0%}——上线前必须解决：可调低目标召回、"
+              f"补正样本后重训，或临时设 force_all_llm=true 逃生。", file=sys.stderr)
     if report["positive"]["recall"] < args.target_recall:
-        # P4 上线安全的关键不是「全局 0.5 阈值召回」，而是「丢弃区不能误丢通知」。
-        # drop_below 已按 target_recall 校准：低于它的样本才不送 LLM，这部分召回达标。
-        # 全局召回低只说明直接二分类（0.5 阈值）不够好，但本方案从不用 0.5 直接定生死，
-        # 中间区一律送 LLM 兜底，所以仍可安全上线；这里仅如实提示，供毕设讨论数据质量。
-        print(f"[注意] 全局 0.5 阈值正样本召回 {report['positive']['recall']:.1%} "
-              f"< {args.target_recall:.0%}（短通知/标注不一致所致）。"
-              f"丢弃区阈值 {drop_below} 已单独校准到召回 ≥{args.target_recall:.0%}，"
-              f"中间区仍送 LLM，故不影响上线安全。", file=sys.stderr)
+        # 上线安全看的是「丢弃区不误丢通知」，不是「全局 0.5 阈值召回」。
+        # 全局召回低只说明直接二分类不够好，但本方案从不用 0.5 直接定生死，
+        # 中间区一律送 LLM 兜底，故不影响安全；此处如实提示，供毕设讨论数据质量。
+        print(f"[说明] 全局 0.5 阈值正样本召回 {report['positive']['recall']:.1%} "
+              f"< {args.target_recall:.0%}（短通知/标注不一致所致）；"
+              f"丢弃区已按上表独立验证，中间区仍送 LLM。", file=sys.stderr)
 
     out_path = Path(args.out) if args.out else (ROOT / "models" / "notice_classifier.joblib")
     out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -202,6 +254,7 @@ def main() -> int:
         "n_positive": sum(labels),
         "n_negative": len(labels) - sum(labels),
         "n_train": len(y_tr),
+        "n_calibration": len(y_cal),
         "n_test": len(y_te),
         "sources": list(REAL_SOURCES),
         "features": {"analyzer": "char", "ngram_range": [1, 3],
@@ -209,6 +262,12 @@ def main() -> int:
         "c": 8.0, "class_weight": "balanced",
         "metrics": report,
         "thresholds": {"drop_below": drop_below, "direct_above": None},
+        "drop_zone_verification": {
+            **drop_verify,
+            "target_recall": args.target_recall,
+            "passed": bool(zone_ok),
+            "split": "阈值由校准集选定，在独立验证集上核实（两集不重叠）",
+        },
         "note": "direct_above 默认关闭；直通只能用规则兜底抽取，会牺牲结构化质量",
     }
     meta_path = out_path.with_name("notice_classifier.meta.json")
