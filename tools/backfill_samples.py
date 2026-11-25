@@ -92,7 +92,8 @@ def _iter_all_messages(source, min_time: int):
 
 
 def run(*, days: int, limit: int, max_llm: int, dry_run: bool,
-        peers: set[str] | None, db_path: str, rule_only: bool = False) -> dict:
+        peers: set[str] | None, db_path: str, rule_only: bool = False,
+        retries: int = 2) -> dict:
     conn = _connect(db_path)
     shadow.ensure_schema(conn)
     ports = build_pipeline_ports()  # 数据源/名称/账号/身份；不取 todo_repo
@@ -166,13 +167,21 @@ def run(*, days: int, limit: int, max_llm: int, dry_run: bool,
             stats["llm_calls"] += 1
             continue
 
-        try:
-            notices = analyze_message(backend, msg, gname, prompt_tpl,
-                                      my_identity=ident)
-        except Exception as e:  # noqa: BLE001 —— 单条判定失败跳过，不影响其它
+        notices = None
+        last_err: Exception | None = None
+        for attempt in range(retries + 1):
+            try:
+                notices = analyze_message(backend, msg, gname, prompt_tpl,
+                                          my_identity=ident)
+                break
+            except Exception as e:  # noqa: BLE001 —— 超时/限流重试，其它也重试
+                last_err = e
+                if attempt < retries:
+                    time.sleep(1 + attempt)  # 1s/2s 退避，避免打爆 API
+        if notices is None:
             stats["errors"] += 1
-            print(f"[warn] 判定失败 msg#{getattr(msg, 'msg_id', '?')}："
-                  f"{type(e).__name__}: {e}", file=sys.stderr)
+            print(f"[warn] 判定失败（重试 {retries} 次）msg#{getattr(msg, 'msg_id', '?')}："
+                  f"{type(last_err).__name__}: {last_err}", file=sys.stderr)
             continue
         stats["llm_calls"] += 1
         shadow.record_training(conn, key, msg, gname, notices, None, ident,
@@ -249,6 +258,7 @@ def main() -> int:
     ap.add_argument("--list-peers", action="store_true",
                     help="只按会话统计通知候选密度，不落库不调 LLM")
     ap.add_argument("--top", type=int, default=30, help="--list-peers 显示前 N 个会话")
+    ap.add_argument("--retries", type=int, default=2, help="单条判定失败重试次数（默认 2）")
     ap.add_argument("--peers", nargs="*", help="只处理这些会话（peer key）")
     ap.add_argument("--db", default=str(Path(config.data_dir) / "digest.sqlite3"),
                     help="SQLite 库路径")
@@ -260,6 +270,7 @@ def main() -> int:
 
     stats = run(days=args.days, limit=args.limit, max_llm=args.max_llm,
                 dry_run=args.dry_run, rule_only=args.rule_only,
+                retries=args.retries,
                 peers=set(args.peers) if args.peers else None,
                 db_path=args.db)
 

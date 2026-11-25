@@ -2,14 +2,14 @@
 ; 阶段 13：在便携目录版之外，提供带安装向导/桌面快捷方式/卸载入口的安装包。
 ;
 ; 用法：
-;   1. 先跑 .venv/Scripts/python.exe tools/build_release.py --version 0.3.0
-;      得到 dist/LocalDigest_<日期>_v0.3.0/（exe + _internal/ + models/）
+;   1. 先跑 .venv/Scripts/python.exe tools/build_release.py --version 0.3.2
+;      得到 dist/LocalDigest_<日期>_v0.3.2/（exe + _internal/ + models/）
 ;   2. 用 Inno Setup 6 编译本脚本（Unicode 版）；
 ;      若产物目录名不同，改下面的 MyBuildDir。
-;   3. 输出 dist/installer/LocalDigest_v0.3.0_Setup.exe
+;   3. 输出 dist/installer/LocalDigest_v0.3.2_Setup.exe
 
 #define MyAppName "LocalDigest"
-#define MyAppVersion "0.3.0"
+#define MyAppVersion "0.3.2"
 #define MyAppPublisher "LocalDigest"
 #define MyAppExeName "LocalDigest.exe"
 ; 产物目录：build_release.py 按日期命名，按实际情况修改
@@ -56,6 +56,7 @@ Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Tasks: de
 Filename: "{app}\{#MyAppExeName}"; Description: "启动 LocalDigest"; Flags: nowait postinstall skipifsilent
 
 [UninstallDelete]
-; 卸载时删除运行时生成的数据（如需保留用户数据，删掉这两行）
-Type: filesandordirs; Name: "{app}\data"
+; P6 发布加固：默认保留用户数据（待办/训练样本/账号配置都在 {app}\data）。
+; 卸载只清日志；data 目录不删，避免误卸载丢掉全部待办与标注数据。
+; 若确实需要彻底卸载，用户可手动删除安装目录下的 data 文件夹。
 Type: filesandordirs; Name: "{app}\logs"
