@@ -57,8 +57,13 @@ def _tag(msg: Message) -> str:
 
 def enrich_message(msg: Message, config: dict, llm_cfg: dict | None = None,
                    on_log: Callable[[str], None] | None = None,
-                   status_box: dict | None = None) -> Message:
+                   status_box: dict | None = None,
+                   cache_conn=None) -> Message:
     """按开关富化一条消息。任何失败都降级返回原 msg，并把原因写进日志。
+
+    P2-D：``cache_conn``（可选 sqlite3.Connection）启用提取结果缓存——
+    OCR/ASR/附件摘要按 (extractor, md5) 命中后直接返回，不再跑模型。
+    不传时行为与旧版一致（兼容纯单测）。
 
     P0-16：``status_box``（可选 dict）回填本次富化状态，供上层写影子表的
     ``extract_status``：
@@ -81,6 +86,23 @@ def enrich_message(msg: Message, config: dict, llm_cfg: dict | None = None,
         box["status"] = status
         box["reason"] = reason
         return out
+
+    def _cached(extractor: str, source_id: str):
+        """P2-D：查提取缓存；命中直接返回 (True, 文本)，否则 (False, None)。"""
+        if cache_conn is None or not source_id:
+            return False, None
+        from localdigest.media import extract_cache as _ec
+        hit = _ec.get(cache_conn, extractor, source_id)
+        if hit is not None:
+            emit(f"{tag} 命中提取缓存（{extractor}, {source_id[:16]}）→ 跳过模型")
+            return True, hit
+        return False, None
+
+    def _remember(extractor: str, source_id: str, text: str) -> None:
+        if cache_conn is None or not source_id:
+            return
+        from localdigest.media import extract_cache as _ec
+        _ec.put(cache_conn, extractor, source_id, text)
 
     # 文本消息：没有媒体可富化，静默返回（避免每条普通消息刷屏）
     if not kind:
@@ -105,10 +127,15 @@ def enrich_message(msg: Message, config: dict, llm_cfg: dict | None = None,
             if path is None:
                 emit(f"{tag} 图片缓存未命中（md5={msg.media_md5}）→ 降级用占位文本")
                 return _ret(msg, "failed", "image_cache_miss")
+            src = msg.media_md5 or str(path)
+            hit, cached = _cached("ocr", src)
+            if hit:
+                return _ret(_append_rich_text(msg, cached), "done")
             emit(f"{tag} 命中本地图片 {path}")
             t0 = time.monotonic()
             rich = _ocr.image_to_text(path)
             emit(f"{tag} 图片 OCR 完成（{time.monotonic() - t0:.2f}s，{len(rich or '')} 字）：{(rich or '')[:120]}")
+            _remember("ocr", src, rich)
             return _ret(_append_rich_text(msg, rich), "done")
 
         if kind == "inline_image":
@@ -147,10 +174,15 @@ def enrich_message(msg: Message, config: dict, llm_cfg: dict | None = None,
             if path is None:
                 emit(f"{tag} 附件缓存未命中（md5={msg.media_md5}）→ 降级用占位文本")
                 return _ret(msg, "failed", "file_cache_miss")
+            src = msg.media_md5 or str(path)
+            hit, cached = _cached("attachment", src)
+            if hit:
+                return _ret(_append_rich_text(msg, cached), "done")
             emit(f"{tag} 命中本地附件 {path}")
             t0 = time.monotonic()
             rich = _att.file_to_summary(path, llm_cfg=llm_cfg)
             emit(f"{tag} 附件摘要完成（{time.monotonic() - t0:.2f}s，{len(rich or '')} 字）：{(rich or '')[:120]}")
+            _remember("attachment", src, rich)
             return _ret(_append_rich_text(msg, rich), "done")
 
         if kind == "audio":
@@ -162,10 +194,15 @@ def enrich_message(msg: Message, config: dict, llm_cfg: dict | None = None,
                 emit(f"{tag} 语音缓存未命中（md5={msg.media_md5}）→ 降级用占位文本")
                 return _ret(msg, "failed", "audio_cache_miss")
             model_size = config.get("asr_model_size") or "small"
+            src = f"{msg.media_md5 or path}:{model_size}"  # 模型变了要重跑
+            hit, cached = _cached("asr", src)
+            if hit:
+                return _ret(_append_rich_text(msg, cached), "done")
             emit(f"{tag} 命中本地语音 {path}，模型={model_size}")
             t0 = time.monotonic()
             rich = _asr.audio_to_text(path, model_size=model_size)
             emit(f"{tag} 语音转写完成（{time.monotonic() - t0:.2f}s，{len(rich or '')} 字）：{(rich or '')[:120]}")
+            _remember("asr", src, rich)
             return _ret(_append_rich_text(msg, rich), "done")
 
         if kind == "video":
@@ -186,10 +223,15 @@ def enrich_message(msg: Message, config: dict, llm_cfg: dict | None = None,
                      f"该语音可能未在本机播放过）→ 降级用占位文本")
                 return _ret(msg, "failed", "wechat_audio_cache_miss")
             model_size = config.get("asr_model_size") or "small"
+            src = f"wx:{svr_id}:{model_size}"
+            hit, cached = _cached("asr", src)
+            if hit:
+                return _ret(_append_rich_text(msg, cached), "done")
             emit(f"{tag} 命中微信语音 BLOB（{len(voice)} 字节，server_id={svr_id}，模型={model_size}）")
             t0 = time.monotonic()
             rich = _asr.audio_bytes_to_text(voice, ".silk", model_size=model_size)
             emit(f"{tag} 微信语音转写完成（{time.monotonic() - t0:.2f}s，{len(rich or '')} 字）：{(rich or '')[:120]}")
+            _remember("asr", src, rich)
             return _ret(_append_rich_text(msg, rich), "done")
 
         if kind == "wechat_media":

@@ -383,7 +383,8 @@ def collect_once(source: MessageSource, ledger: Ledger, judge: Judge,
                 from localdigest.media.enrich import enrich_message
                 before = msg.text
                 msg = enrich_message(msg, media_config, llm_cfg=llm_config,
-                                     on_log=log, status_box=status_box)
+                                     on_log=log, status_box=status_box,
+                                     cache_conn=conn)  # P2-D：按 md5 复用 OCR/ASR 结果
                 if msg.text != before:
                     log(f"[富化 msg#{msg.msg_id}] 送入判定的文本已富化：{msg.text[:200]}")
             return msg, status_box
