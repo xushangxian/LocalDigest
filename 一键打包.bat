@@ -79,6 +79,7 @@ rem ---------- 5. 附带排障文档（方便拷给别人） ----------
 set "OUT=%CD%\dist\%REL%"
 if exist "打包与移植说明.md"           copy /y "打包与移植说明.md"           "%OUT%\打包与移植说明.md"           >nul 2>&1
 if exist "排障交接-跨机取钥与账号名.md"  copy /y "排障交接-跨机取钥与账号名.md"  "%OUT%\排障交接-跨机取钥与账号名.md"  >nul 2>&1
+if exist "LocalDigest跨机测试文档.md"  copy /y "LocalDigest跨机测试文档.md"  "%OUT%\LocalDigest跨机测试文档.md"  >nul 2>&1
 
 rem ---------- 6. 完成 ----------
 echo  ============================================================
