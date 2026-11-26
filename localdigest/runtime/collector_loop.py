@@ -168,6 +168,7 @@ def _log_media_switches(media_config: dict) -> None:
         + "　语音转写=" + _flag(asr_on, av.get("asr", False))
         + "　附件摘要=" + _flag(att_on, av.get("attachment", False))
         + (f"（ASR 模型={media_config.get('asr_model_size') or 'small'}）" if asr_on else "")
+        + "　缓存未命中=" + ("降级送判定" if media_config.get("miss_fallback", True) else "严格重试")
     )
     # 开关开了但依赖缺失 —— 明确告知用户「开了也没效果」，避免误以为程序坏了
     for name, on, ready in (("图片OCR", ocr_on, av.get("ocr", False)),

@@ -26,10 +26,22 @@ def test_ocr_disabled_is_skipped_not_failed(monkeypatch):
     assert box["status"] == "skipped"
 
 
-def test_cache_miss_is_failed(monkeypatch):
+def test_cache_miss_degrades_by_default(monkeypatch):
+    """跨机日志：未命中若永远 pending，审批页会整条漏掉该通知。"""
     monkeypatch.setattr(enrich._locator, "find_media", lambda *a, **k: None)
     box = {}
-    enrich.enrich_message(_media_msg(), {"ocr_enabled": True}, status_box=box)
+    out = enrich.enrich_message(_media_msg(), {"ocr_enabled": True}, status_box=box)
+    assert box["status"] == "done"
+    assert box["reason"] == "image_cache_miss_degraded"
+    assert out.text == "[图片内容未能读取]"
+
+
+def test_cache_miss_can_stay_failed_in_strict_mode(monkeypatch):
+    monkeypatch.setattr(enrich._locator, "find_media", lambda *a, **k: None)
+    box = {}
+    enrich.enrich_message(_media_msg(),
+                          {"ocr_enabled": True, "miss_fallback": False},
+                          status_box=box)
     assert box["status"] == "failed"
     assert box["reason"] == "image_cache_miss"
 

@@ -125,6 +125,16 @@ def enrich_message(msg: Message, config: dict, llm_cfg: dict | None = None,
             if path is None:
                 path = _locator.find_media(msg.media_md5, "image")
             if path is None:
+                if config.get("miss_fallback", True):
+                    # 跨机日志：图片缓存未命中会让消息永远停在 pending（每 10 分钟
+                    # 重试一次），审批页因此少掉整条通知。这里给出确定性的降级
+                    # 文本，照常送 LLM 结合同会话语境判定；文案固定，不会让
+                    # 判重哈希抖动。想保持严格重试可设 media.miss_fallback=false。
+                    emit(f"{tag} 图片缓存未命中（md5={msg.media_md5}）"
+                         "→ 降级为「图片内容未能读取」送判定")
+                    return _ret(
+                        replace(msg, text="[图片内容未能读取]"),
+                        "done", "image_cache_miss_degraded")
                 emit(f"{tag} 图片缓存未命中（md5={msg.media_md5}）→ 降级用占位文本")
                 return _ret(msg, "failed", "image_cache_miss")
             src = msg.media_md5 or str(path)

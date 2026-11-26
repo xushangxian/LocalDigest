@@ -98,6 +98,10 @@ def get_media_config() -> dict:
         # P0-17：微信图片(3)/视频(43)默认不扫描——微信媒体拿不到 md5，无法富化，
         # 放开会让占位文本大量进 LLM 浪费 token。P2 规则层就绪后用户显式开启。
         "wechat_media_enabled": bool(env.get("wechat_media_enabled", False)),
+        # 图片/语音缓存未命中时是否降级为可读占位文本照常送判定。
+        # 默认开：否则这类消息会永远停在 pending、审批页整条通知丢失。
+        # 设 false 保持严格重试（等用户在 QQ 里重新打开图片后再识别）。
+        "miss_fallback": bool(env.get("miss_fallback", True)),
     }
 
 
