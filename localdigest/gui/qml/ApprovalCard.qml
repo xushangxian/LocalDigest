@@ -33,6 +33,7 @@ Item {
     property var bridge
     property bool animate: true
     property bool selected: false
+    property bool expanded: false
 
     signal rowSelected(int row)
     signal approveRequested(int row, string title)
@@ -170,16 +171,25 @@ Item {
         }
 
         Text {
+            id: previewText
             width: parent.width
+            // 列表卡片默认 2 行；长通知点一下展开全文，避免「原文显示不全」。
             text: (card.sender ? card.sender + "：" : "") + card.content
+                  + (card.expanded || card.content.length <= 60 ? "" : "  …（点击展开）")
             color: Theme.muted
             font.family: Theme.fontFamily
             font.pixelSize: Theme.fontSizeAux
             lineHeight: Theme.lineHeightNormal
             wrapMode: Text.WordWrap
-            maximumLineCount: 2
-            elide: Text.ElideRight
+            maximumLineCount: card.expanded ? 0 : 2
+            elide: card.expanded ? Text.ElideNone : Text.ElideRight
             textFormat: Text.PlainText
+            MouseArea {
+                anchors.fill: parent
+                enabled: !card.expanded && card.content.length > 60
+                cursorShape: enabled ? Qt.PointingHandCursor : Qt.ArrowCursor
+                onClicked: { card.expanded = true; mouse.accepted = true }
+            }
         }
 
         Text {

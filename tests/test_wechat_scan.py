@@ -68,6 +68,19 @@ def test_range_is_left_closed_right_open():
     assert in_time_range(600, {"end": 3000}, global_min_time=600) is True
 
 
+def test_text_decoding_falls_back_to_gb18030():
+    """旧实现会把 GBK 正文解成 U+FFFD 再删掉，表现为原文缺字。"""
+    from localdigest.core.parsers.messages import _clean_text
+    assert _clean_text("明天下午三点开会".encode("gb18030")) == "明天下午三点开会"
+    assert _clean_text("第一行\n第二行".encode("utf-8")) == "第一行\n第二行"
+
+
+def test_encrypted_sender_uid_is_shortened():
+    from localdigest.gui.qml_bridge import _display_sender
+    assert _display_sender("u_rVJDWDMELt1g3Ft6Yvlm5A") == "成员 rVJDWD…"
+    assert _display_sender("QQ 1063567039") == "QQ 1063567039"
+
+
 def test_source_paths_report_message_db_count(monkeypatch):
     """跨机日志：根目录存在但 0 个消息库时，界面必须说清，而不是「已找到」。"""
     from localdigest import accounts, settings_store

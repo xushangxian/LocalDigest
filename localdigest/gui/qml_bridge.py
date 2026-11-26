@@ -554,11 +554,18 @@ def _name_list_display(item: dict) -> dict:
     }
 
 
+def _display_sender(sender: str) -> str:
+    """未解析的 QQ 加密 uid 显示为短标签，避免整串随机字符像乱码。"""
+    s = str(sender or "")
+    m = re.fullmatch(r"u_([A-Za-z0-9_-]{6})[A-Za-z0-9_-]+", s)
+    return f"成员 {m.group(1)}…" if m else s
+
+
 def build_approval_record(item: dict) -> dict:
     return {
         "message_key": str(item.get("message_key") or ""),
         "group": str(item.get("group_name") or ""),
-        "sender": str(item.get("sender") or ""),
+        "sender": _display_sender(str(item.get("sender") or "")),
         "content": str(item.get("content") or ""),
         "title": str(item.get("title") or ""),
         "note": str(item.get("note") or ""),

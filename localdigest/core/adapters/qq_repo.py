@@ -27,6 +27,7 @@ def iter_messages(db_path: str | Path,
     """
     conn = sqlite3.connect(_ro_uri(db_path), uri=True)
     conn.row_factory = sqlite3.Row
+    sender_names = load_sender_names(db_path)
     cols = "[40001],[40020],[40021],[40050],[40093],[40800]"
     where = "[40800] IS NOT NULL"
     args: list = []
@@ -45,6 +46,8 @@ def iter_messages(db_path: str | Path,
                 msg = parse_message(row, kind)
                 if msg is None:
                     continue
+                if not msg.sender_nick and msg.sender_uid in sender_names:
+                    msg.sender_nick = sender_names[msg.sender_uid]
                 if only_peers is not None and msg.peer not in only_peers:
                     continue
                 yield msg
@@ -81,6 +84,29 @@ def load_peer_names(msg_db_path: str | Path) -> dict[str, str]:
             uid, uin = str(uid), str(uin)
             if uid.startswith("u_") and uin and uid not in names:
                 names[uid] = "好友 " + uin
+    except sqlite3.Error:
+        pass
+    finally:
+        conn.close()
+    return names
+
+
+def load_sender_names(msg_db_path: str | Path) -> dict[str, str]:
+    """加密 uid → 可读发送者名（QQ 号），用于群消息。
+
+    QQ 群消息的 sender_nick 恒为空，界面只能显示 ``u_xxx`` 这种随机串，
+    用户会当成乱码。nt_uid_mapping_table 里能查到一部分 uid→QQ 号，
+    查不到的再由界面层退化成短标签。
+    """
+    conn = sqlite3.connect(_ro_uri(msg_db_path), uri=True)
+    names: dict[str, str] = {}
+    try:
+        for uid, uin in conn.execute(
+                "SELECT [48902],[1002] FROM nt_uid_mapping_table "
+                "WHERE [48902] IS NOT NULL AND [1002] IS NOT NULL"):
+            uid, uin = str(uid), str(uin)
+            if uid.startswith("u_") and uin and uid not in names:
+                names[uid] = "QQ " + uin
     except sqlite3.Error:
         pass
     finally:

@@ -163,8 +163,22 @@ def _fields(b: bytes) -> dict[int, list[bytes]]:
 
 
 def _clean_text(raw: bytes) -> str:
-    """UTF-8 解码并去掉控制符（保留换行/制表符/中文/emoji）。"""
-    s = raw.decode("utf-8", "replace").replace("\ufffd", "")
+    """解码消息正文并去掉控制符（保留换行/制表符/中文/emoji）。
+
+    旧实现直接 ``decode("utf-8","replace")`` 再把 U+FFFD 删掉，遇到 GBK 编码的
+    老消息会**静默丢字**，表现为「原文显示不全」。这里先按 UTF-8 严格解，
+    失败再退 GB18030（覆盖 GBK/GB2312），最后才用替换字符兜底。
+    """
+    if not raw:
+        return ""
+    try:
+        s = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        try:
+            s = raw.decode("gb18030")
+        except UnicodeDecodeError:
+            s = raw.decode("utf-8", "replace")
+    s = s.replace("\ufffd", "")
     return "".join(ch for ch in s if ch.isprintable() or ch in "\n\t").strip()
 
 
