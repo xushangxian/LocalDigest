@@ -220,6 +220,39 @@ def collect_once(source: MessageSource, ledger: Ledger, judge: Judge,
     warn = on_warn or (lambda _m: None)
     error = on_error or (lambda _m: None)
 
+    # 判定链路可观测性：逐条记录「过滤 → 二分类 → 路由 → 结论」。
+    # 默认开启（写 analysis.log，不刷 GUI 太多），可用 settings.trace_enabled 关。
+    # 只写文件、不进 GUI 高噪区：用 runlog.detail(topic="analysis")。
+    try:
+        from localdigest.settings import get_trace_config
+        _trace_cfg = get_trace_config()
+    except Exception:  # noqa: BLE001
+        _trace_cfg = {"enabled": True}
+
+    def trace(msg: Message, stage: str, detail: str = "") -> None:
+        """一条消息一个节点的结构化诊断行，统一落到 logs/analysis.log。
+
+        格式：``[TRACE msg#<id> <stage>] <群> | <正文前40> | <detail>``。
+        跨机日志可按 ``grep '[TRACE msg#<id>'`` 串起整条判定链。
+        """
+        if not _trace_cfg.get("enabled", True):
+            return
+        try:
+            from localdigest import runlog
+            gname = names.get(msg.peer, msg.peer)
+            head = f"[TRACE msg#{msg.msg_id} {stage}] "
+            body = f"{gname} | {(msg.text or '').replace(chr(10), ' ')[:40]}"
+            if detail:
+                body += f" | {detail}"
+            runlog.detail(head + body, topic="analysis")
+        except Exception:  # noqa: BLE001 —— 诊断绝不阻断判定
+            pass
+
+    def _dedup_trace(msg: Message, state: str) -> None:
+        """判重节点：unchanged 的逐条也留痕，解释「判重跳过 N 条」到底是谁。"""
+        if state not in ("new", "changed", "pending"):
+            trace(msg, "DEDUP", f"判重状态={state}（正文/哈希未变，本轮跳过）")
+
     # P2-B：规则层配置（None 时读 settings；显式传 {} / {"enabled":False} 做对照）
     if rules_config is None:
         try:
@@ -272,20 +305,36 @@ def collect_once(source: MessageSource, ledger: Ledger, judge: Judge,
         群名/时间/人名占位符），保证训练/预测分布一致。
         """
         if classifier_config.get("force_all_llm") or not classifier_config.get("enabled", True):
+            trace(msg, "SKLEARN_SKIP",
+                  f"逃生开关：force_all_llm={classifier_config.get('force_all_llm')} "
+                  f"enabled={classifier_config.get('enabled', True)} → 全量送 LLM")
             return None
         try:
             from localdigest.ml.classifier import classify_window, is_available
             from localdigest.shadow import build_window
             if not is_available():
+                trace(msg, "SKLEARN_SKIP", "权重不可用（缺失/损坏）→ 全量送 LLM")
                 return None
-            window, _, _ = build_window(msg, gname, None, identities.get(msg.peer))
+            window, raw_text, _ = build_window(msg, gname, None, identities.get(msg.peer))
+            # 送入二分类的完整文本（脱敏窗口）+ 概率/阈值留档，跨机可复现。
+            trace(msg, "SKLEARN_INPUT",
+                  f"窗口字符={len(window)} 原文={raw_text[:60]!r}")
+            try:
+                from localdigest import runlog as _rl
+                _rl.detail(f"===SKLEARN WINDOW msg#{msg.msg_id}===\n{window}", topic="analysis")
+            except Exception:  # noqa: BLE001
+                pass
             decision = classify_window(
                 window,
                 drop_below=classifier_config.get("drop_below"),
                 direct_above=classifier_config.get("direct_above"))
             if decision is None:
+                trace(msg, "SKLEARN_SKIP", "classify_window 返回 None → 全量送 LLM")
                 return None
             classifier_stats["calls"] += 1
+            trace(msg, "SKLEARN_RESULT",
+                  f"p(通知)={decision.prob:.4f} action={decision.action} "
+                  f"阈值={decision.used_threshold} 路由={'LLM' if decision.action != 'drop' else '丢弃(候选)'}")
             if decision.action == "drop":
                 # P4-D 身份豁免：名单图 / 点名我的消息带身份信号，身份判定在
                 # _judge_and_store 里，分类器 drop 会短路它 → 一律改走 LLM。
@@ -293,10 +342,12 @@ def collect_once(source: MessageSource, ledger: Ledger, judge: Judge,
                     getattr(msg, "text", ""), identities.get(msg.peer))
                 if exempt:
                     classifier_stats["exempt"] += 1
+                    trace(msg, "ROUTE", f"二分类 drop 但身份豁免（{exempt}）→ 送 LLM")
                     log(f"[分类器豁免 msg#{msg.msg_id}] 命中{exempt}，"
                         f"p(通知)={decision.prob:.3f} 但带身份信号，改送 LLM 判定")
                     return None
                 classifier_stats["drops"] += 1
+                trace(msg, "ROUTE", "二分类 drop，无豁免 → 丢弃，不送 LLM")
                 log(f"[分类器丢弃 msg#{msg.msg_id}] "
                     f"p(通知)={decision.prob:.3f} < {decision.used_threshold}（不送 LLM）")
                 return "drop"
@@ -308,8 +359,10 @@ def collect_once(source: MessageSource, ledger: Ledger, judge: Judge,
                 log(f"[分类器高置信 msg#{msg.msg_id}] "
                     f"p(通知)={decision.prob:.3f} ≥ {decision.used_threshold}（仍送 LLM 抽取）")
                 return "llm"
+            trace(msg, "ROUTE", "二分类 llm/direct → 送 LLM 结构化抽取")
             return "llm"
-        except Exception:  # noqa: BLE001 —— 分类器绝不能影响判定链
+        except Exception as e:  # noqa: BLE001 —— 分类器绝不能影响判定链
+            trace(msg, "SKLEARN_SKIP", f"分类器异常 {type(e).__name__}: {e} → 全量送 LLM")
             return None
 
     def _classifier_drop(msg: Message, gname: str) -> None:
@@ -439,6 +492,9 @@ def collect_once(source: MessageSource, ledger: Ledger, judge: Judge,
             titles: list[str] | None = None  # 影子样本用；批量模式下无标题上下文
             try:
                 if notices is None:
+                    trace(msg, "ROUTE_LLM",
+                          f"送 LLM：result={'analyze' if judge is not None else '?'} "
+                          f"上文={len(context_messages or [])}条")
                     titles = _titles_for(msg, gname, account or get_account())
                     ident = identities.get(msg.peer)
                     kwargs: dict = {}
@@ -504,6 +560,11 @@ def collect_once(source: MessageSource, ledger: Ledger, judge: Judge,
                         shadow_training(msg, gname, notices, titles, ident)
                 except Exception:  # noqa: BLE001 —— 影子表失败不影响判定
                     pass
+                _verdict = "；".join(
+                    f"{n.get('title', '?')}(due={n.get('due_at') or '-'})"
+                    for n in (notices or [])[:6]) or "非通知/无待办"
+                trace(msg, "VERDICT",
+                      f"判定结论 {len(notices or [])} 条：{_verdict[:200]}")
                 outcomes = apply_notices(conn, msg, notices, gname, auto_approve,
                                          extra_analysis=name_extra or None)
                 # 名单命中我 → 派生一条「活动日待办」审批（due_at=报名时的活动举办日）。
@@ -549,12 +610,15 @@ def collect_once(source: MessageSource, ledger: Ledger, judge: Judge,
             gname = names.get(msg.peer, msg.peer)
             # 滑动窗口在富化 replace(msg) 之前取，避免上下文丢失。
             context = list(getattr(msg, "_context_neighbors", None) or [])
+            trace(msg, "RECV", f"平台={msg.table} 发送者={msg.sender_nick or msg.sender_uid or '?'} "
+                               f"上文={len(context)}条")
             # 修复 A + P0-6：审批态短路；rejected/blocked 且正文变化只写提示不自动恢复。
             try:
                 _gate = approval_gate(conn, msg)
             except Exception:  # noqa: BLE001 —— gate 失败退回原保守短路
                 _gate = "skip" if has_approval_record(conn, msg) else "pass"
             if _gate in ("skip", "needs_review"):
+                trace(msg, "GATE", f"审批态={_gate}，本轮不重复判定")
                 if _gate == "needs_review":
                     try:
                         mark_needs_review(conn, msg)
@@ -574,6 +638,7 @@ def collect_once(source: MessageSource, ledger: Ledger, judge: Judge,
                 from localdigest.llm.rules import evaluate as _rule_evaluate
                 _decision = _rule_evaluate(msg.text or "", rules_config)
                 if _decision.drop:
+                    trace(msg, "RULE_DROP", f"规则={_decision.rule} 原因={_decision.reason}")
                     log(f"[规则丢弃 msg#{msg.msg_id}] {_decision.rule}（{_decision.reason}）："
                         f"{(msg.text or '')[:40]}")
                     _rule_drop = getattr(getattr(judge, "backend", None),
@@ -593,6 +658,8 @@ def collect_once(source: MessageSource, ledger: Ledger, judge: Judge,
                     return
             except Exception:  # noqa: BLE001 —— 规则层异常绝不影响判定链
                 pass
+            else:
+                trace(msg, "RULE_PASS", "规则层放行（非应答/非纯符号/长度达标）")
 
             had_media = bool(getattr(msg, "media_kind", ""))
             msg, _enrich_status = _enrich(msg)
@@ -743,7 +810,8 @@ def collect_once(source: MessageSource, ledger: Ledger, judge: Judge,
         qq_msgs = _with_context(
             m for m in (_call_source("peers", iter(())) or ()) if _qq_keep(m))
         qq_scan = scan_once("", ledger, lambda m: safe_handler(m, qq_account),
-                            messages=qq_msgs, media_signature=media_sig)
+                            messages=qq_msgs, media_signature=media_sig,
+                            on_state=_dedup_trace)
         result.found += qq_scan.total
         result.new += qq_scan.pending
         log(f"QQ 过滤：不在监听范围 {qq_filter['peer']} 条、时间范围外 {qq_filter['time']} 条"
@@ -768,7 +836,8 @@ def collect_once(source: MessageSource, ledger: Ledger, judge: Judge,
 
             stream = _with_context(m for m in wx_msgs if _wx_keep(m))
             wx_scan = scan_once("", ledger, lambda m: safe_handler(m, wechat_account),
-                                messages=stream, media_signature=media_sig)
+                                messages=stream, media_signature=media_sig,
+                                on_state=_dedup_trace)
             result.found += wx_scan.total
             result.new += wx_scan.pending
             log(f"微信过滤：不在监听范围 {wx_filter['peer']} 条、时间范围外 {wx_filter['time']} 条"
@@ -792,7 +861,8 @@ def collect_once(source: MessageSource, ledger: Ledger, judge: Judge,
 
             stream = _with_context(m for m in dt_msgs if _dt_keep(m))
             dt_scan = scan_once("", ledger, lambda m: safe_handler(m, dingtalk_account),
-                                messages=stream, media_signature=media_sig)
+                                messages=stream, media_signature=media_sig,
+                                on_state=_dedup_trace)
             result.found += dt_scan.total
             result.new += dt_scan.pending
             log(f"钉钉过滤：不在监听范围 {dt_filter['peer']} 条、时间范围外 {dt_filter['time']} 条"

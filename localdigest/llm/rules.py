@@ -40,6 +40,19 @@ _NON_TEXT_RE = re.compile(r"^[\d\+\-\*\.\,\!\?\!\~\?\s/\\|·、,，。!！?？~�
 _URL_RE = re.compile(r"^\s*(?:https?://|www\.)\S+\s*$", re.I)
 _EMOJI_RE = re.compile(r"^[\U0001F300-\U0001FAFF\u2600-\u27BF\uFE0F\u200D\s]+$")
 
+# 模糊讨论/建议语气：跨机案例「溢出看学校安排吧，要么再开一节课要么踢掉
+# 多余的重选」被 LLM 误判成通知。这类消息的特征是商量口吻 + 无明确时间 + 无
+# 实义事项词（"安排/开课/重选"是泛词，不是可分派的动作）。
+_DISCUSSION_RE = re.compile(
+    r"要么.{1,30}要么|看.{0,10}安排吧|要不(?:是|就)?|"
+    r"建议(?:学校|老师|学院|大家)?|能不能|可不可以|"
+    r"感觉(?:应该|可以)|不如(?:就)?|干脆|是不是可以")
+# 强事项词：出现这些说明是真实通知，模糊讨论规则一律放行。
+_STRONG_EVENT_WORDS = (
+    "会议", "例会", "开会", "培训", "讲座", "考试", "测验", "作业", "报告",
+    "论文", "提交", "报名", "缴费", "截止", "班会", "团建", "比赛", "志愿",
+    "领取", "评教", "评优", "评奖", "放假", "停课", "调课",)
+
 
 # ---------------------------------------------------------------- P0 兼容判定函数
 # 保留原函数签名，供 fallback shim / pipeline 对照门 / 旧调用方使用。
@@ -81,6 +94,24 @@ def should_drop_short_result(text: str) -> bool:
     if any(w in t for w in EVENT_WORDS):
         return False
     if DATE_RE.search(t) or REL_RE.search(t) or TIME_RE.search(t):
+        return False
+    return True
+
+
+def is_vague_discussion(text: str) -> bool:
+    """模糊讨论/建议（无时间、无实义事项、商量口吻）→ 不是通知。
+
+    只有三条同时成立才丢弃，尽量不误杀：
+    1. 出现商量/建议语气词（要么…要么 / 要不 / 建议 / 能不能 等）；
+    2. 没有明确时间（日期/相对日/时刻）；
+    3. 没有强事项词（会议/考试/报名/截止 等可分派动作）。
+    """
+    t = (text or "").strip()
+    if not _DISCUSSION_RE.search(t):
+        return False
+    if DATE_RE.search(t) or REL_RE.search(t) or TIME_RE.search(t):
+        return False
+    if any(w in t for w in _STRONG_EVENT_WORDS):
         return False
     return True
 
@@ -145,6 +176,7 @@ _RULES: tuple[tuple[str, callable, str], ...] = (
     ("url_only", lambda t: bool(_URL_RE.match(t)), "纯链接"),
     ("emoji_only", lambda t: bool(_EMOJI_RE.match(t)) and bool(t.strip()), "纯表情"),
     ("too_short", should_drop_short_result, "过短且无事项目标/时间词"),
+    ("vague_discussion", is_vague_discussion, "模糊讨论/建议，无明确事项和时间"),
 )
 
 # 全部规则名（配置里可逐条开关）

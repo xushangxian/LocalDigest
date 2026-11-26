@@ -121,3 +121,46 @@ def test_analyze_batch_accepts_explicit_prompt():
                   text="明天开会", raw=b"")
     pipeline.analyze_batch(FakeBackend(), [msg], "群", prompt_tpl="显式模板 {context}")
     assert "显式模板" in seen["prompt"]
+
+
+def test_msg_send_day_fallback_and_1970_guard():
+    """跨机案例：坏时间戳(epoch 0/极小值)不得回退成 1970；正常值用发送日。"""
+    from datetime import datetime
+    from localdigest.llm.pipeline import msg_send_day, msg_send_dt, _fmt_time
+
+    class M:
+        def __init__(self, ts):
+            self.time = ts
+
+    today = datetime.now().strftime("%Y-%m-%d")
+    # 坏时间戳：0 / 1970 附近的 960 秒 / 未来值 → 全部回退到今天
+    for bad in (0, 960, 4102444801):
+        assert msg_send_day(M(bad)) == today
+        assert msg_send_dt(M(bad)) is None
+        assert _fmt_time(bad) == ""
+    # 正常时间戳 → 用发送日
+    ts = int(datetime(2026, 5, 14, 12, 22).timestamp())
+    assert msg_send_day(M(ts)) == "2026-05-14"
+    assert msg_send_dt(M(ts)).year == 2026
+    assert _fmt_time(ts).startswith("2026-05-14")
+
+
+def test_fragment_title_repair():
+    """跨机案例：「截止时间27日」碎片不得当标题，用上文实义句重写并标 low。"""
+    from localdigest.core.parsers.messages import Message
+    from localdigest.llm.pipeline import _repair_fragment_title, _is_fragment
+
+    assert _is_fragment("截止时间27日")
+    assert _is_fragment("途径：钉钉")
+    assert not _is_fragment("明天下午3点开会")
+
+    msg = Message(table="qq", msg_id=1, time=0, peer="g", sender_uid="u1",
+                  sender_nick="", elem_type=1, text="截止时间27日", raw=b"")
+    ctx = [type("M", (), {"text": "@全体成员 按照学院要求联系本科生指导教师"})()]
+    items = [{"title": "截止时间27日", "due_at": "2026-09-27T23:59:59",
+              "importance": "mid", "note": ""}]
+    out = _repair_fragment_title(items, msg, ctx)
+    assert "截止时间27日" not in out[0]["title"]
+    assert "本科生指导教师" in out[0]["title"]
+    assert out[0]["importance"] == "low"
+    assert "核对" in out[0]["note"]

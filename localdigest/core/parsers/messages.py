@@ -195,7 +195,17 @@ def parse_message(row: Mapping[str, Any], table: str) -> Message | None:
     sender_uid = row["40020"] or ""
     if not sender_uid and F_SENDER_UID_IN_BODY in f:
         sender_uid = f[F_SENDER_UID_IN_BODY][0].decode("utf-8", "replace")
-    sender_nick = row["40093"] or ""
+    # 群消息的发送者中文名在 [40090]（群名片/显示名），[40093] 通常为空；
+    # 老库/私聊用 [40093]。优先 40090，其次 40093。
+    sender_nick = ""
+    for key in ("40090", "40093"):
+        try:
+            val = row[key]
+        except (KeyError, IndexError):
+            continue
+        if val and str(val).strip():
+            sender_nick = str(val).strip()
+            break
 
     # 媒体公共字段（图片/文件/视频都有 45406 md5）
     md5_raw = f.get(F_MEDIA_MD5, [b""])[0]

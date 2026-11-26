@@ -22,6 +22,36 @@ from localdigest.processing.scheduler import ScanResult, scan_once
 from localdigest.processing.store import ProcessingStore, content_hash, message_key
 
 
+# ---------------------------------------------------------------- 消息发送日（时间回退基准）
+_MIN_VALID_TS = 946684800  # 2000-01-01 00:00:00 UTC；早于此视为坏时间戳（1970 等）
+
+def msg_send_day(msg: Message) -> str:
+    """消息发送日 YYYY-MM-DD，作为「规则/模型都没给出时间」时的回退基准。
+
+    旧实现直接 ``datetime.fromtimestamp(msg.time)``：坏时间戳（QQ 40050 为 0
+    或极小值 → 1970-01-01）会被当成合法日期，导致所有相对时间算错。这里统一
+    拦一道：时间戳必须是合理秒级值，否则回退到「今天」，绝不用 1970。
+    """
+    ts = getattr(msg, "time", 0) or 0
+    if _MIN_VALID_TS < ts < 4102444800:  # 2000-01-01 ~ 2100-01-01
+        try:
+            return datetime.fromtimestamp(ts).strftime("%Y-%m-%d")
+        except (ValueError, OSError, OverflowError):
+            pass
+    return datetime.now().strftime("%Y-%m-%d")
+
+
+def msg_send_dt(msg: Message) -> datetime | None:
+    """消息发送时刻；坏时间戳返回 None（调用方按「当前时间」处理）。"""
+    ts = getattr(msg, "time", 0) or 0
+    if _MIN_VALID_TS < ts < 4102444800:
+        try:
+            return datetime.fromtimestamp(ts)
+        except (ValueError, OSError, OverflowError):
+            return None
+    return None
+
+
 # ---------------------------------------------------------------- P0-14 截断可观测
 MAX_NOTICES = 12  # 单条消息最多落库的通知数（模型偶发吐出十几条时的保护上限）
 
@@ -246,10 +276,17 @@ def fuse_rule_time(items: list[dict], msg_text: str,
 
 
 def _fmt_time(ts: int) -> str:
-    """把消息时间戳格式化成「YYYY-MM-DD HH:MM 周X」，供 prompt 推算相对日期。"""
-    if not ts:
+    """把消息时间戳格式化成「YYYY-MM-DD HH:MM 周X」，供 prompt 推算相对日期。
+
+    坏时间戳（0 / 1970 附近 / 未来值）返回空串，不把 epoch 喂给模型——
+    否则模型会基于 1970 年算出错误的相对日期。
+    """
+    if not ts or not (_MIN_VALID_TS < ts < 4102444800):
         return ""
-    dt = datetime.fromtimestamp(ts)
+    try:
+        dt = datetime.fromtimestamp(ts)
+    except (ValueError, OSError, OverflowError):
+        return ""
     return dt.strftime("%Y-%m-%d %H:%M") + " 周" + "一二三四五六日"[dt.weekday()]
 
 
@@ -297,6 +334,72 @@ def analyze_prompt(backend: LLMBackend, prompt: str,
         if fb:
             return fb, raw + "\n[规则兜底]"
     return items, raw
+
+
+# 碎片补充句：这些是同群通知被拆条后的「尾巴」，单独看没有实义事项，
+# 模型常把「截止时间27日」当成标题凭空建待办。
+_FRAGMENT_RE = re.compile(
+    r"^(截止时间?|截止日期?|时间|地点|途径|方式|报名方式|链接)[：:是为]?\s*\S{0,12}$"
+    r"|^@全体成员\s*$"
+    r"|^\d{1,2}\s*[日号]前?$")
+
+
+def _is_fragment(text: str) -> bool:
+    t = (text or "").strip()
+    if not t or len(t) > 20:
+        return False
+    if _FRAGMENT_RE.match(t):
+        return True
+    # 「截止时间27日」「途径：钉钉」这类：去掉时间/前缀后没有实义事项词
+    from localdigest.llm.rules import EVENT_WORDS
+    core = re.sub(r"(截止|时间|地点|途径|方式|报名)[：:是为]?\s*", "", t)
+    core = re.sub(r"\d{1,2}\s*[月日号/-]?\s*\d{0,2}\s*[日号]?", "", core)
+    core = re.sub(r"[，。；！!\s]", "", core)
+    return len(core) <= 4 and not any(w in core for w in EVENT_WORDS)
+
+
+def _repair_fragment_title(items: list[dict], msg: Message,
+                           context_messages: list | None) -> list[dict]:
+    """碎片消息（截止时间27日/途径：钉钉）产出的待办：从同会话上文补标题。
+
+    通知正文往往在图里，OCR 拿不到时只剩「截止时间27日」这条尾巴。此时模型
+    会把它当独立事项建一条标题为「截止时间27日」的错误待办。这里尝试从上文
+    里找含实义事项的消息，用它的标题/首句重写本条标题，并降级为 low +
+    提示核对，绝不静默产出断章取义的标题。
+    """
+    if not items or not _is_fragment(msg.text or ""):
+        return items
+    from localdigest.llm.rules import EVENT_WORDS
+    candidate = ""
+    fallback_candidate = ""
+    for m in reversed(list(context_messages or [])):
+        t = (m.text or "").strip()
+        if not t or t.startswith("["):  # 跳过 [图片]/[语音] 占位
+            continue
+        if _is_fragment(t) or len(t) < 8:
+            continue
+        if any(w in t for w in EVENT_WORDS):
+            candidate = t
+            break
+        # 没有事项词但确是实义句（如「按照学院要求联系本科生指导教师」）→ 记下兜底
+        if not fallback_candidate:
+            fallback_candidate = t
+    candidate = candidate or fallback_candidate
+    for it in items:
+        old = (it.get("title") or "").strip()
+        if candidate:
+            # 用上文实义句浓缩成 ≤20 字标题（去掉开头 @全体成员/@某人 前缀）
+            first_clause = re.split(r"[，。；;\n]", candidate)[0].strip()
+            first_clause = re.sub(r"^(@[^\s　]+[\s　]*)+", "", first_clause).strip()
+            new_title = first_clause[:20] or old
+            from localdigest import runlog as _rl
+            _rl.log(f"[碎片标题修正 msg#{msg.msg_id}] 「{old}」→「{new_title}」（取自同会话上文）")
+            it["title"] = new_title
+        it["importance"] = "low"
+        it["time_confidence"] = min(float(it.get("time_confidence") or 0.5), 0.4)
+        it["time_reason"] = (it.get("time_reason") or "") + "；原文为续接碎片，请对照群消息核对"
+        it["note"] = ((it.get("note") or "") + "；" if it.get("note") else "") + "来源为续接碎片，标题据上文推断，请人工核对"
+    return items
 
 
 class AnalysisError(Exception):
@@ -361,12 +464,11 @@ def _analyze_once(backend: LLMBackend, msg: Message, group_name: str,
             if x and str(x).strip())
     items, raw = analyze_prompt(
         backend, prompt, retry, source_text=msg.text,
-        when=datetime.fromtimestamp(msg.time) if msg.time else None,
-        my_names=_my_names)
+        when=msg_send_dt(msg), my_names=_my_names)
     if identity_text:
         for it in items:
             it["identity_snapshot"] = identity_text
-    when_dt = datetime.fromtimestamp(msg.time) if msg.time else None
+    when_dt = msg_send_dt(msg)
     # 多事项保险：模型把清单式消息压成 ≤1 条时，用规则拆成多条（各自截止日期）。
     # 只在原文确有多个「事项+日期」时生效；单条消息完全不受影响。
     if len(items) <= 1:
@@ -381,6 +483,9 @@ def _analyze_once(backend: LLMBackend, msg: Message, group_name: str,
     # 规则时间融合：用确定性解析器覆盖/校验模型算出的 due_at
     if items:
         items = fuse_rule_time(items, msg.text, when_dt)
+        # 碎片续接消息：标题从同会话上文补，标低置信待核对（合并判定关闭时的兜底）。
+        # batch 开启时由 cluster 合并语义处理，这里不重复干预。
+        items = _repair_fragment_title(items, msg, context_messages)
     # P0-8：过短消息（≤4 字）模型容易凭空补出内容 → 但白名单过大漏杀真通知。
     # 改用 fallback.should_drop_short_result（复用 EVENT_WORDS + 时间词），
     # 「周六开会」「周四培训」等短通知可进审批，纯闲聊「去哪玩」仍丢弃。
@@ -629,7 +734,8 @@ def _append_change_note(old_note: str, old_due: str | None,
         try:
             from datetime import datetime
             stamp = (datetime.fromtimestamp(msg_time).strftime("%m-%d %H:%M")
-                     if msg_time else datetime.now().strftime("%m-%d %H:%M"))
+                     if msg_time and _MIN_VALID_TS < msg_time < 4102444800
+                     else datetime.now().strftime("%m-%d %H:%M"))
         except Exception:  # noqa: BLE001
             stamp = ""
         evidence = f"[{stamp} 改期原文] {text}" if stamp else f"[改期原文] {text}"
@@ -784,7 +890,12 @@ def notice_to_todo_ops(msg: Message, notices: list[dict], group_name: str) -> li
         except Exception:  # noqa: BLE001 —— 报名识别失败不影响原判定
             a = raw_a
         title = (a.get("title") or "").strip() or msg.text[:20] or "未命名通知"
+        # 规则/模型都没给出时间 → 按消息发送当天（旧行为），不再留空。
         due_at = a.get("due_at") or None
+        if not due_at:
+            due_at = msg_send_day(msg)
+            from localdigest import runlog as _rl
+            _rl.log(f"[时间回退 msg#{msg.msg_id}] 原文无时间，截止日按消息发送日 {due_at}")
         note = a.get("note") or ""
         category = a.get("category") or "other"
         importance = a.get("importance") or "mid"
@@ -811,8 +922,7 @@ def notice_to_todo_ops(msg: Message, notices: list[dict], group_name: str) -> li
             "source_time": msg.time,
             # 动作日 = 消息发布日：报名类事项据此在「今日日程」提醒，
             # due_at 仍是活动日，二者不冲突。
-            "action_date": (datetime.fromtimestamp(msg.time).strftime("%Y-%m-%d")
-                            if msg.time else datetime.now().strftime("%Y-%m-%d")),
+            "action_date": msg_send_day(msg),
             "identity_relevance": a.get("identity_relevance"),
             "related_points": a.get("related_points") or [],
             "unrelated_points": a.get("unrelated_points") or [],
@@ -838,8 +948,7 @@ def notice_to_todo_op(msg: Message, analysis: dict, group_name: str) -> dict | N
         return None
     op = ops[0]
     if not op["due_at"]:
-        op["due_at"] = (datetime.fromtimestamp(msg.time).strftime("%Y-%m-%d")
-                        if msg.time else datetime.now().strftime("%Y-%m-%d"))
+        op["due_at"] = msg_send_day(msg)
     op["operation_id"] = message_key(msg)
     op["request_hash"] = content_hash(msg)
     return op

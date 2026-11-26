@@ -99,3 +99,18 @@ def test_source_paths_report_message_db_count(monkeypatch):
     res = facade_mod.LocalFacade().set_source_paths("", r"C:\files\xwechat_files")
     assert res["wechat_ok"] is True          # 根目录确实存在
     assert len(res["wechat_dbs"]) == 1       # 但只有 1 个账号真有库
+
+
+def test_qq_sender_display_name_from_40090():
+    """跨机案例：QQ 群发送者不再显示 u_xxx 随机串，取 [40090] 群显示名。"""
+    from pathlib import Path
+    from localdigest.core.adapters.qq_repo import load_sender_names
+    db = Path("data/accounts/qq_2858578071/nt_msg.plain")
+    if not db.exists():
+        import pytest
+        pytest.skip("本机无 QQ 明文库")
+    names = load_sender_names(db)
+    assert names.get("u_rVJDWDMELt1g3Ft6Yvlm5A") == "谭小球"
+    assert names.get("u_UYhABP7YAQ00Je9QhTdX2g") == "班助 杨俊杰"
+    # 没有任何一名是整串加密 uid（界面乱码根因）
+    assert not any(v.startswith("u_") for v in names.values())

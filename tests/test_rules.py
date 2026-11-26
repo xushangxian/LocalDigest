@@ -62,3 +62,19 @@ def test_get_rules_config_reads_settings(monkeypatch):
     assert cfg["enabled"] is False
     assert cfg["rules"]["ack"] is False
     assert cfg["rules"]["url_only"] is True
+
+
+def test_vague_discussion_dropped():
+    """跨机案例：讨论/建议语气、无时间无实义事项 → 前置丢弃，不进 LLM。"""
+    assert rules.evaluate("溢出看学校安排吧，要么再开一节课要么踢掉多余的重选，").rule == "vague_discussion"
+    assert rules.evaluate("要不我们再考虑一下").drop
+    assert rules.evaluate("建议学校增加名额").drop
+
+
+def test_vague_discussion_not_kill_real_notices():
+    """有时间或强事项词的真实通知必须放行。"""
+    for text in ("会议改为周五下午3点", "明天下午3点开会",
+                 "请大家于本周五前提交报名材料", "截止27日",
+                 "讲座安排如下，周六上午9点",
+                 "要么周六考试要么周日考试，请全体同学注意"):
+        assert not rules.evaluate(text).drop, text

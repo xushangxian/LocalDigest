@@ -28,7 +28,8 @@ def iter_messages(db_path: str | Path,
     conn = sqlite3.connect(_ro_uri(db_path), uri=True)
     conn.row_factory = sqlite3.Row
     sender_names = load_sender_names(db_path)
-    cols = "[40001],[40020],[40021],[40050],[40093],[40800]"
+    # [40090] = 群内发送者显示名（中文），[40093] = 昵称（群消息里多为空）
+    cols = "[40001],[40020],[40021],[40050],[40090],[40093],[40800]"
     where = "[40800] IS NOT NULL"
     args: list = []
     if min_time is not None:
@@ -92,14 +93,47 @@ def load_peer_names(msg_db_path: str | Path) -> dict[str, str]:
 
 
 def load_sender_names(msg_db_path: str | Path) -> dict[str, str]:
-    """加密 uid → 可读发送者名（QQ 号），用于群消息。
+    """加密 uid → 可读发送者名，用于群消息。
 
-    QQ 群消息的 sender_nick 恒为空，界面只能显示 ``u_xxx`` 这种随机串，
-    用户会当成乱码。nt_uid_mapping_table 里能查到一部分 uid→QQ 号，
-    查不到的再由界面层退化成短标签。
+    跨机日志里发送者显示成 ``u_rVJDW...`` 随机串（用户当成乱码）。真正的
+    中文名存在三处，按可靠性优先级取：
+
+    1. ``group_msg_table.[40020] → [40090]``：群内显示名/群名片，覆盖率最高；
+    2. ``recent_contact_v3_table``：好友备注/昵称/别名；
+    3. ``nt_uid_mapping_table``：uid→QQ 号（仅兜底）。
+
+    查不到的再由界面层退化成短标签（"成员 xxxxxx…"），绝不显示整串加密 uid。
     """
     conn = sqlite3.connect(_ro_uri(msg_db_path), uri=True)
     names: dict[str, str] = {}
+    # 1) 群消息显示名（同一 uid 多次改名取最新一条）
+    try:
+        for uid, nick in conn.execute(
+                "SELECT [40020],[40090] FROM group_msg_table "
+                "WHERE [40020] IS NOT NULL AND [40090] IS NOT NULL AND [40090] <> '' "
+                "ORDER BY [40050] DESC"):
+            uid, nick = str(uid), str(nick).strip()
+            if uid.startswith("u_") and nick and uid not in names:
+                names[uid] = nick
+    except sqlite3.Error:
+        pass
+    # 2) 联系人表：好友备注/别名/昵称 + 群记录关联 uid
+    try:
+        cols = "[40021],[40020],[40093],[40094],[40095],[41135],[41148]"
+        for row in conn.execute(
+                f"SELECT {cols} FROM recent_contact_v3_table "
+                "WHERE [40021] IS NOT NULL OR [40020] IS NOT NULL"):
+            peer, linked_uid = str(row[0] or ""), str(row[1] or "")
+            candidates = [str(x or "").strip() for x in row[2:]]
+            name = next((c for c in candidates if c), "")
+            if not name:
+                continue
+            for uid in (peer, linked_uid):
+                if (uid.startswith("u_") and uid not in names):
+                    names[uid] = name
+    except sqlite3.Error:
+        pass
+    # 3) uid→QQ 号兜底（只给还没名字的）
     try:
         for uid, uin in conn.execute(
                 "SELECT [48902],[1002] FROM nt_uid_mapping_table "

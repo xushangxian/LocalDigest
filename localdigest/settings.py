@@ -77,6 +77,19 @@ def get_context_config() -> dict:
     return {"neighbors": max(0, min(8, n))}
 
 
+# ---------------------------------------------------------------- 判定链路诊断日志
+
+def get_trace_config() -> dict:
+    """判定链路逐条诊断日志开关（写 logs/analysis.log，不刷 GUI）。
+
+    打开后每条消息在「收到 → 规则层 → 二分类 → 路由 → 写库/丢弃」各节点
+    都会写一行 ``[TRACE msg#... <stage>]``，便于跨机排查「某条通知为什么没进审批」。
+    默认开；设置 ``diagnostics.trace_enabled=false`` 可关（高频群怕日志太大时用）。
+    """
+    env = load_settings().get("diagnostics") or {}
+    return {"enabled": bool(env.get("trace_enabled", True))}
+
+
 # ---------------------------------------------------------------- 媒体富化（阶段 13）
 
 def get_media_config() -> dict:
