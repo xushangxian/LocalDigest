@@ -323,10 +323,19 @@ class LocalFacade:
         accounts.refresh_registry()
         qq_dbs = accounts.qq_db_candidates()
         wx_roots = accounts._wechat_root_dirs()
+        # 旧实现只看根目录是否存在 → 路径填对但目录下没有 message_*.db 时
+        # 界面仍显示「已找到」，用户只能逐个账号点解密去试。
+        wx_dbs: list[str] = []
+        try:
+            for a in accounts.detect_wechat_accounts():
+                wx_dbs.extend(str(p) for p in (a.get("message_dbs") or []))
+        except Exception:  # noqa: BLE001 —— 探测失败退回根目录判断
+            pass
         dt_bases = _dingtalk_bases(accounts)
         return {
             "qq": [str(p) for p in qq_dbs],
             "wechat": [str(p) for p in wx_roots],
+            "wechat_dbs": wx_dbs,
             "dingtalk": [str(p) for p in dt_bases],
             "qq_ok": bool(qq_dbs),
             "wechat_ok": bool(wx_roots),

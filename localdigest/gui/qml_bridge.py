@@ -1975,8 +1975,11 @@ class Backend(QObject):
         parts = []
         parts.append(f"QQ：{len(res['qq'])} 个消息库" if res.get("qq_ok")
                      else "QQ：未找到 nt_msg.db")
-        parts.append(f"微信：{len(res['wechat'])} 个数据目录" if res.get("wechat_ok")
-                     else "微信：未找到 xwechat_files")
+        wx_dbs = res.get("wechat_dbs") or []
+        parts.append(f"微信：{len(wx_dbs)} 个消息库 / {len(res['wechat'])} 个数据目录"
+                     if wx_dbs else
+                     ("微信：找到目录但没有 message_*.db（请填 xwechat_files 根目录）"
+                      if res.get("wechat_ok") else "微信：未找到 xwechat_files"))
         parts.append(f"钉钉：{len(res['dingtalk'])} 个数据目录" if res.get("dingtalk_ok")
                      else "钉钉：未找到 DBFiles/dingtalk.db")
         self._account_info = self._build_account_info()
@@ -2000,6 +2003,14 @@ class Backend(QObject):
     @Slot(result="QVariantList")
     def accountOptions(self) -> list:  # noqa: N802
         """设置页三个平台账号下拉的选项（QQ / 微信 / 钉钉）。"""
+        # 路径/账号变化后下拉必须跟着更新：旧实现只读持久化的 known，
+        # 用户改完微信路径不重扫就看不到新账号，只能靠反复点解密试。
+        try:
+            refresh = getattr(self._facade, "accounts", None)
+            if callable(refresh):
+                refresh()
+        except Exception:  # noqa: BLE001 —— 重扫失败仍显示上次的列表
+            pass
         out = []
         for platform in ("qq", "wechat", "dingtalk"):
             items = [{"key": "", "label": "（自动 / 未选择）",
@@ -2007,6 +2018,20 @@ class Backend(QObject):
             for a in self._facade.known_accounts(platform):
                 key = str(a.get("key") or "")
                 label = self._facade.account_label(key)
+                if platform == "wechat":
+                    # 跨机反馈：4~5 个 wxid 看不出哪个是自己登录的账号。
+                    # 在下拉项里直接标出库数与最近消息时间，无需逐个切换试探。
+                    try:
+                        import datetime as _dt
+                        dbs = a.get("message_dbs") or []
+                        bits = [f"{len(dbs)} 个库"]
+                        mt = a.get("mtime")
+                        if mt:
+                            bits.append("最近 " + _dt.datetime.fromtimestamp(
+                                float(mt)).strftime("%m-%d %H:%M"))
+                        label += "（" + "｜".join(bits) + "）"
+                    except Exception:  # noqa: BLE001 —— 只是提示，不能影响选项
+                        pass
                 if not self._facade.account_present(a):
                     label += "（当前未登录）"
                 items.append({

@@ -66,3 +66,23 @@ def test_range_is_left_closed_right_open():
     # 起始留空 → 继承全局 min_time
     assert in_time_range(500, {"end": 3000}, global_min_time=600) is False
     assert in_time_range(600, {"end": 3000}, global_min_time=600) is True
+
+
+def test_source_paths_report_message_db_count(monkeypatch):
+    """跨机日志：根目录存在但 0 个消息库时，界面必须说清，而不是「已找到」。"""
+    from localdigest import accounts, settings_store
+    from localdigest import facade as facade_mod
+
+    monkeypatch.setattr(settings_store.store, "update", lambda *a, **k: None)
+    monkeypatch.setattr(accounts, "refresh_registry", lambda: {})
+    monkeypatch.setattr(accounts, "qq_db_candidates", lambda: [])
+    monkeypatch.setattr(accounts, "_wechat_root_dirs", lambda: ["xwechat_files"])
+    monkeypatch.setattr(accounts, "detect_wechat_accounts", lambda: [
+        {"key": "wechat:a", "message_dbs": ["a/message_0.db"]},
+        {"key": "wechat:b", "message_dbs": []},
+    ])
+    monkeypatch.setattr(facade_mod, "_dingtalk_bases", lambda a: [])
+
+    res = facade_mod.LocalFacade().set_source_paths("", r"C:\files\xwechat_files")
+    assert res["wechat_ok"] is True          # 根目录确实存在
+    assert len(res["wechat_dbs"]) == 1       # 但只有 1 个账号真有库
