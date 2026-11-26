@@ -115,20 +115,47 @@ def _pick_time(text: str, date_match_end: int = 0) -> tuple[int, int] | None:
     return hour, minute
 
 
+# 规则兜底标题：寒暄句里「提前」恰好也在 EVENT_WORDS，旧实现按原句顺序取
+# 第一个命中词的子句，于是「提前预祝各位同学节日快乐」「要求提前离校」被当成
+# 事项标题。这里改为按「真实事项词」打分选句，并显式排除寒暄套话。
+_GREETING_RE = re.compile(r"预祝|祝您|祝各位|节日快乐|阖家团圆|新年快乐|大家好")
+_TITLE_LEAD_RE = re.compile(r"^(?:请|要求|务必|现将|特此|通知|提前|老师们|同学们|各位|大家)+")
+_TITLE_STRONG = ("会议", "例会", "开会", "培训", "讲座", "考试", "测验", "作业",
+                 "报告", "论文", "材料", "提交", "报名", "缴费", "截止", "班会",
+                 "团建", "比赛", "志愿", "评教", "评优", "测评", "领取", "审批",
+                 "请假", "答辩", "活动", "提醒", "注意事项", "安全")
+_TITLE_WEAK = ("安排", "登录", "调整", "改为", "延期", "取消", "地点")
+
+
 def _title(text: str) -> str:
-    """从原文提炼一个 ≤20 字标题：去掉寒暄、日期、时刻、改期词、地点词。"""
+    """从原文提炼一个 ≤20 字标题：按事项词打分，跳过寒暄与纯修饰句。"""
     body = re.sub(r"^[^：:]{0,12}[：:]", "", text.strip())  # 去掉「各位老师：」
-    for c in re.split(r"[，,。；;\n]", body):
-        if not any(w in c for w in EVENT_WORDS):
-            continue
-        t = DATE_RE.sub("", c)
-        t = re.sub(r"(上午|早上|中午|下午|晚上|傍晚)?\s*\d{1,2}\s*[:：点时]\s*\d{0,2}",
-                   "", t)
-        t = re.split(r"调整为|改为|改到|延期到|推迟到|提前到|变更到|地点", t)[0]
-        t = re.sub(r"^(原定于|定于|将于|关于)+", "", t).strip(" 的了，,。；;：:")
-        if t:
-            return t[:20]
-    return body[:20] or text[:20]
+    clauses = [c.strip() for c in re.split(r"[，,。；;\n]", body) if c.strip()]
+
+    def _score(c: str) -> int:
+        if _GREETING_RE.search(c):
+            return -100
+        strong = sum(1 for w in _TITLE_STRONG if w in c)
+        weak = sum(1 for w in _TITLE_WEAK if w in c)
+        return strong * 2 + weak
+
+    best = ""
+    best_score = 0
+    for c in clauses:
+        s = _score(c)
+        if s > best_score:
+            best, best_score = c, s
+    if not best:
+        # 没有真实事项词时退回旧的「任意事件词」策略，至少不比原实现差。
+        best = next((c for c in clauses if any(w in c for w in EVENT_WORDS)), body)
+
+    t = DATE_RE.sub("", best)
+    t = re.sub(r"(上午|早上|中午|下午|晚上|傍晚)?\s*\d{1,2}\s*[:：点时]\s*\d{0,2}",
+               "", t)
+    t = re.split(r"调整为|改为|改到|延期到|推迟到|提前到|变更到|地点", t)[0]
+    t = re.sub(r"^(原定于|定于|将于|关于)+", "", t)
+    t = _TITLE_LEAD_RE.sub("", t).strip(" 的了，,。；;：:")
+    return t[:20] or body[:20] or text[:20]
 
 
 def _category(text: str) -> str:

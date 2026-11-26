@@ -3,8 +3,33 @@
 from __future__ import annotations
 
 from typing import Protocol
+from urllib.parse import urlsplit
 
 import httpx
+
+
+def normalize_endpoint(endpoint: str) -> str:
+    """补齐 endpoint 缺失的协议头，并去掉尾部斜杠。
+
+    设置页允许只填 ``api.siliconflow.cn/v1`` 或 ``localhost:11434``；
+    httpx 对无 scheme 的 URL 会直接抛 ``UnsupportedProtocol``，使每轮判定
+    全部失败、消息只能走规则兜底（表现为审批里出现「截止时间27日」这类
+    断章取义的标题）。这里在**后端构造时**统一补全，覆盖扫描、测试连接、
+    附件摘要、旧 GUI 四条调用路径，而不需要用户重新填写设置。
+
+    - ``localhost`` / ``127.0.0.1`` / ``0.0.0.0`` / ``[::1]`` → ``http://``
+    - 其它域名/IP → ``https://``（主流 OpenAI 兼容服务均为 HTTPS）
+    - 已带 ``http://`` / ``https://`` 的原样保留（仅去尾部 ``/``）
+    """
+    e = (endpoint or "").strip().rstrip("/")
+    if not e:
+        return ""
+    if e.startswith(("http://", "https://")):
+        return e
+    host = urlsplit("//" + e).hostname or ""
+    if host.lower() in ("localhost", "127.0.0.1", "0.0.0.0", "::1"):
+        return "http://" + e
+    return "https://" + e
 
 
 class LLMBackend(Protocol):
@@ -53,7 +78,7 @@ class _UsageRecorder:
 class OllamaBackend(_UsageRecorder):
     def __init__(self, endpoint: str = "http://127.0.0.1:11434", model: str = "qwen3.6:35b"):
         super().__init__()
-        self.endpoint = endpoint.rstrip("/")
+        self.endpoint = normalize_endpoint(endpoint)
         self.model = model
 
     def complete(self, prompt: str, model: str = "") -> str:
@@ -108,7 +133,7 @@ def openai_chat_url(endpoint: str) -> str:
     设置页让用户填 https://api.siliconflow.cn/v1 这类 base_url；
     如果已经填了完整路径就原样使用，避免拼出 /v1/chat/completions/chat/completions。
     """
-    e = (endpoint or "").strip().rstrip("/")
+    e = normalize_endpoint(endpoint)
     if e.endswith("/chat/completions"):
         return e
     return e + "/chat/completions"
@@ -117,7 +142,7 @@ def openai_chat_url(endpoint: str) -> str:
 class OpenAICompatBackend(_UsageRecorder):
     def __init__(self, endpoint: str, model: str, api_key: str = "", timeout: float = 180.0):
         super().__init__()
-        self.endpoint = endpoint.rstrip("/")
+        self.endpoint = normalize_endpoint(endpoint)
         self.model = model
         self.api_key = api_key
         self.timeout = timeout

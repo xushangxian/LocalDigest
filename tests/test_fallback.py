@@ -1,5 +1,5 @@
 """P0-9 回归：is_ack_only 不得误杀单字有效内容。"""
-from localdigest.llm.fallback import is_ack_only, looks_notifiable
+from localdigest.llm.fallback import is_ack_only, looks_notifiable, _title
 
 
 def test_ack_patterns_are_dropped():
@@ -29,3 +29,22 @@ def test_looks_notifiable_requires_time_and_event():
     assert looks_notifiable("明天下午3点开会")
     assert not looks_notifiable("哈哈哈")
     assert not looks_notifiable("x" * 501)
+
+
+def test_title_skips_greetings():
+    """跨机日志：LLM 未连通时规则兜底曾给出「提前预祝各位同学节日快乐」。"""
+    greeting = ("亲爱的同学们：\n2026年中秋节假期即将到来，提前预祝各位同学节日快乐，"
+                "阖家团圆！现将假期安全相关注意事项提醒如下，请同学们牢固树立安全意识。")
+    title = _title(greeting)
+    assert "预祝" not in title
+    assert "节日快乐" not in title
+    assert title
+
+
+def test_title_prefers_real_topic_over_modifier():
+    """跨机日志：转发学院通知曾被兜底成「要求提前离校」，真实事项是请假审批。"""
+    text = ("转发学院通知：临近国庆，学生又会以各种理由请假不上课，要求提前离校，"
+            "请老师们严格请假审批，对照课表，有课的不允许请假提前离校，谢谢@所有人")
+    title = _title(text)
+    assert "请假审批" in title or "离校" not in title
+    assert "要求提前" not in title

@@ -134,11 +134,13 @@ class BackendJudge:
 
     def analyze(self, msg: Message, group_name: str,
                 history_titles: list[str] | None = None,
-                my_identity: dict | None = None) -> list[dict]:
+                my_identity: dict | None = None,
+                context_messages: list | None = None) -> list[dict]:
         """逐条判定。``history_titles`` 供改期消息沿用原通知标题（可选）。"""
         return analyze_message(self.backend, msg, group_name, self.prompt,
                                history_titles=history_titles,
-                               my_identity=my_identity)
+                               my_identity=my_identity,
+                               context_messages=context_messages)
 
     def analyze_cluster(self, messages: list, group_name: str,
                         history_titles: list[str] | None = None,

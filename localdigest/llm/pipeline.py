@@ -306,7 +306,8 @@ class AnalysisError(Exception):
 def _analyze_once(backend: LLMBackend, msg: Message, group_name: str,
                   prompt_tpl: str,
                   history_titles: list[str] | None = None,
-                  my_identity: dict | None = None) -> list[dict]:
+                  my_identity: dict | None = None,
+                  context_messages: list | None = None) -> list[dict]:
     from localdigest import runlog
     from localdigest.llm.fallback import is_ack_only, should_drop_short_result
 
@@ -322,7 +323,15 @@ def _analyze_once(backend: LLMBackend, msg: Message, group_name: str,
             _rule_drop()
         return []
 
-    ctx = prompts.build_context([_msg_ctx(msg)])
+    ctx = ""
+    if context_messages:
+        # 跨机日志：「截止时间27日」是同群上文的续接消息，单看必然断章取义。
+        # 只把相邻消息作为**只读语境**附上，判定对象仍是本条 msg —— 规则兜底、
+        # 训练样本、写库都只看本条，上文消息不会被误转成待办。
+        ctx += ("【同会话上文（仅供理解语境，不要当作本条通知）】\n"
+                + prompts.build_context([_msg_ctx(m) for m in context_messages])
+                + "\n\n【本条待判定消息】\n")
+    ctx += prompts.build_context([_msg_ctx(msg)])
     if history_titles:
         # 改期消息单独看不知改的是谁 → 附上同群近期通知标题，让模型沿用正确标题
         hist = "\n".join(f"- {t}" for t in history_titles[:5])
@@ -442,16 +451,19 @@ def _merge_variants(primary: list[dict], other: list[dict]) -> list[dict]:
 def analyze_message(backend: LLMBackend, msg: Message, group_name: str,
                     prompt_tpl: str | None = None,
                     history_titles: list[str] | None = None,
-                    my_identity: dict | None = None) -> list[dict]:
+                    my_identity: dict | None = None,
+                    context_messages: list | None = None) -> list[dict]:
     """单条消息 → 通知数组（可能为空、可能多条）。
 
     只调用一次模型。重复消息/重复分析由两层挡住：
-    - scan 层：同账号同正文已处理过 → 不再进 LLM（content_key）；
+    - scan 层：同账号同正文已处理过 → 不要进 LLM（content_key）；
     - 写库层：同一源消息 + 同标题 + 同截止 → 不重复建待办。
     history_titles：改期消息的同群近期通知标题，供模型沿用正确标题。
+    context_messages：同会话相邻上文（只读语境），见 get_context_config。
     """
     tpl = prompt_tpl or prompts.effective_prompt()
-    return _analyze_once(backend, msg, group_name, tpl, history_titles, my_identity)
+    return _analyze_once(backend, msg, group_name, tpl, history_titles,
+                         my_identity, context_messages)
 
 
 def analyze_batch(backend: LLMBackend, messages: list[Message], group_name: str,

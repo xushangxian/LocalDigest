@@ -57,6 +57,26 @@ def get_llm_config() -> dict:
     }
 
 
+# ---------------------------------------------------------------- 判定上下文
+
+def get_context_config() -> dict:
+    """单条判定时附带的「同会话上文」条数。
+
+    班级群里常见「@全体成员 → [图片] → 途径：钉钉 → 截止时间27日」这种
+    拆成多条的同一个通知。逐条送模型时最后一条只有「截止时间27日」，
+    模型只能凭空编标题。默认带上前 3 条同会话消息作**只读语境**，
+    待判定消息仍只有本条（不会把上文消息转成待办）。
+
+    设置为 ``llm.context_neighbors``，0 = 关闭（回到旧行为），上限 8。
+    """
+    env = load_settings().get("llm") or {}
+    try:
+        n = int(env.get("context_neighbors", 3))
+    except (TypeError, ValueError):
+        n = 3
+    return {"neighbors": max(0, min(8, n))}
+
+
 # ---------------------------------------------------------------- 媒体富化（阶段 13）
 
 def get_media_config() -> dict:

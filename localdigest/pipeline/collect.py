@@ -194,7 +194,8 @@ def collect_once(source: MessageSource, ledger: Ledger, judge: Judge,
                  batch_enabled: bool = False,
                  cluster_window: int = 300,
                  rules_config: dict | None = None,
-                 classifier_config: dict | None = None) -> CollectResult:
+                 classifier_config: dict | None = None,
+                 context_neighbors: int | None = None) -> CollectResult:
     """执行一轮采集。单条失败只记入 ``failed``，不中断整轮。
 
     ``rules_config``：P2 规则层配置（``settings.get_rules_config()``）；None 时
@@ -236,6 +237,33 @@ def collect_once(source: MessageSource, ledger: Ledger, judge: Judge,
         except Exception:  # noqa: BLE001
             classifier_config = {"force_all_llm": True}
     classifier_stats = {"drops": 0, "calls": 0, "direct": 0, "exempt": 0}
+
+    # 跨机日志：同群通知常被拆成「@全体成员 → [图片] → 途径：钉钉 → 截止时间27日」，
+    # 逐条判定最后一条必然断章取义。每轮维护一个按会话分组的滑动窗口，
+    # 把上 N 条作为只读语境交给 LLM；判定/写库对象仍只有本条。
+    if context_neighbors is None:
+        try:
+            from localdigest.settings import get_context_config
+            context_neighbors = get_context_config()["neighbors"]
+        except Exception:  # noqa: BLE001 —— 配置读不到退回旧行为
+            context_neighbors = 0
+    context_neighbors = max(0, min(8, int(context_neighbors or 0)))
+
+    def _with_context(stream):
+        """给每条消息挂上同会话的前 N 条（不含自己），不改变消息内容/判重键。"""
+        if not context_neighbors:
+            yield from stream
+            return
+        from collections import deque
+        recent: dict[str, deque] = {}
+        for m in stream:
+            window = recent.setdefault(m.peer, deque(maxlen=context_neighbors))
+            try:
+                setattr(m, "_context_neighbors", list(window))
+            except Exception:  # noqa: BLE001 —— 不可变消息对象则跳过语境
+                pass
+            window.append(m)
+            yield m
 
     def _classifier_action(msg: Message, gname: str) -> str | None:
         """返回 'drop'/'llm'/'direct'，分类器不可用或异常时返回 None（=走 LLM）。
@@ -405,7 +433,8 @@ def collect_once(source: MessageSource, ledger: Ledger, judge: Judge,
         def _judge_and_store(msg: Message, gname: str,
                             notices: list[dict] | None = None,
                             cluster_correction: bool = False,
-                            account: str | None = None) -> None:
+                            account: str | None = None,
+                            context_messages: list | None = None) -> None:
             """判定（可传外部批量结果）+ 写库 + 标记 + 计数。失败走指数退避。"""
             titles: list[str] | None = None  # 影子样本用；批量模式下无标题上下文
             try:
@@ -417,6 +446,8 @@ def collect_once(source: MessageSource, ledger: Ledger, judge: Judge,
                         kwargs["history_titles"] = titles
                     if ident:
                         kwargs["my_identity"] = ident
+                    if context_messages:
+                        kwargs["context_messages"] = context_messages
                     try:
                         notices = judge.analyze(msg, gname, **kwargs)
                     except TypeError:
@@ -516,6 +547,8 @@ def collect_once(source: MessageSource, ledger: Ledger, judge: Judge,
 
         def handler(msg: Message, account: str) -> None:
             gname = names.get(msg.peer, msg.peer)
+            # 滑动窗口在富化 replace(msg) 之前取，避免上下文丢失。
+            context = list(getattr(msg, "_context_neighbors", None) or [])
             # 修复 A + P0-6：审批态短路；rejected/blocked 且正文变化只写提示不自动恢复。
             try:
                 _gate = approval_gate(conn, msg)
@@ -596,7 +629,7 @@ def collect_once(source: MessageSource, ledger: Ledger, judge: Judge,
             if batch_enabled:
                 pending.append((msg, gname, account))
             else:
-                _judge_and_store(msg, gname)
+                _judge_and_store(msg, gname, context_messages=context)
 
         def flush_pending() -> None:
             """批量模式：按账号+会话分簇，逐簇一次判定；失败回退逐条，绝不丢消息。"""
@@ -707,7 +740,8 @@ def collect_once(source: MessageSource, ledger: Ledger, judge: Judge,
                 return False
             return True
 
-        qq_msgs = (m for m in (_call_source("peers", iter(())) or ()) if _qq_keep(m))
+        qq_msgs = _with_context(
+            m for m in (_call_source("peers", iter(())) or ()) if _qq_keep(m))
         qq_scan = scan_once("", ledger, lambda m: safe_handler(m, qq_account),
                             messages=qq_msgs, media_signature=media_sig)
         result.found += qq_scan.total
@@ -732,7 +766,7 @@ def collect_once(source: MessageSource, ledger: Ledger, judge: Judge,
                     return False
                 return True
 
-            stream = (m for m in wx_msgs if _wx_keep(m))
+            stream = _with_context(m for m in wx_msgs if _wx_keep(m))
             wx_scan = scan_once("", ledger, lambda m: safe_handler(m, wechat_account),
                                 messages=stream, media_signature=media_sig)
             result.found += wx_scan.total
@@ -756,7 +790,7 @@ def collect_once(source: MessageSource, ledger: Ledger, judge: Judge,
                     return False
                 return True
 
-            stream = (m for m in dt_msgs if _dt_keep(m))
+            stream = _with_context(m for m in dt_msgs if _dt_keep(m))
             dt_scan = scan_once("", ledger, lambda m: safe_handler(m, dingtalk_account),
                                 messages=stream, media_signature=media_sig)
             result.found += dt_scan.total

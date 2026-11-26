@@ -225,6 +225,9 @@ def _run_round_unlocked(backend=None) -> CollectResult:
     batch_cfg = settings.get_batch_config()
     runlog.log("消息合并判定：" + ("开启" if batch_cfg["batch_enabled"] else "关闭（逐条）")
                + f"，分簇窗口 {batch_cfg['cluster_window']}s")
+    ctx_neighbors = settings.get_context_config()["neighbors"]
+    runlog.log("判定上下文：" + (f"附加上文 {ctx_neighbors} 条（只读，不转待办）"
+                                 if ctx_neighbors else "关闭（单条判定）"))
     if min_time is None:
         runlog.log("起始时间限制：无（从头监听全部历史）")
     else:
