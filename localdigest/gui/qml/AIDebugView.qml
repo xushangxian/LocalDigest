@@ -282,7 +282,8 @@ Item {
                 }
 
                 ColumnLayout {
-                    visible: root.bridge && root.bridge.aiUsageText !== ""
+                    visible: root.bridge && (root.bridge.aiUsageText !== ""
+                                             || root.bridge.aiUsageLedgerText !== "")
                     Layout.preferredWidth: 170
                     spacing: 2
 
@@ -303,6 +304,17 @@ Item {
                         font.family: Theme.fontFamily
                         font.pixelSize: Theme.fontSizeCaption
                         elide: Text.ElideRight
+                    }
+                    Text {
+                        objectName: "aiUsageLedgerText"
+                        Layout.fillWidth: true
+                        text: root.bridge ? root.bridge.aiUsageLedgerText : ""
+                        color: Theme.faint
+                        font.family: Theme.fontFamily
+                        font.pixelSize: Theme.fontSizeCaption
+                        elide: Text.ElideRight
+                        ToolTip.text: "本地模型与网络 API 的进程累计消耗（含后台扫描）"
+                        ToolTip.visible: hovered && text !== ""
                     }
                 }
             }

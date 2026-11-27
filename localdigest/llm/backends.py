@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import threading
 from typing import Protocol
 from urllib.parse import urlsplit
 
 import httpx
+
+
 
 
 def normalize_endpoint(endpoint: str) -> str:
@@ -49,8 +52,51 @@ def empty_usage() -> dict:
             "calls": 0, "reported": False, "rule_drops": 0}
 
 
+# ---------------------------------------------------------------- token 台账
+# 进程级累计，按「本地 Ollama / 网络 API」分开记。后端实例每轮扫描都新建，
+# 实例里的 usage 只反映单次调用；台账把跨轮/跨页面的消耗累计起来，供界面显示
+# 「网络 API 一共烧了多少 token」。api_key 绝不进日志。
+_LEDGER_LOCK = threading.Lock()
+_LEDGER: dict[str, dict] = {"local": empty_usage(), "api": empty_usage()}
+
+
+def usage_ledger() -> dict:
+    """按层返回进程级累计用量快照（深拷贝，调用方改动不影响台账）。
+
+    返回 ``{"local": {...}, "api": {...}}``，每层结构与 :func:`empty_usage` 相同。
+    """
+    with _LEDGER_LOCK:
+        return {k: dict(v) for k, v in _LEDGER.items()}
+
+
+def reset_usage_ledger() -> None:
+    """清空进程累计（测试 / 用户手动清零用）。"""
+    with _LEDGER_LOCK:
+        for k in _LEDGER:
+            _LEDGER[k] = empty_usage()
+
+
+def _add_to_ledger(layer: str, p: int, c: int) -> None:
+    with _LEDGER_LOCK:
+        u = _LEDGER.setdefault(layer, empty_usage())
+        u["calls"] += 1
+        u["prompt_tokens"] += p
+        u["completion_tokens"] += c
+        u["total_tokens"] += p + c
+        if p or c:
+            u["reported"] = True
+
+
 class _UsageRecorder:
-    """给后端记录 token 用量。``complete`` 里每调一次模型累加一次。"""
+    """给后端记录 token 用量。``complete`` 里每调一次模型累加一次。
+
+    子类用 ``layer`` / ``layer_label`` 标明「本地模型 / 网络 API」，
+    每次调用写一条结构化日志（analysis.log）并累加到进程台账。
+    """
+
+    layer = "local"          # local / api / fake
+    layer_label = "本地模型"  # 日志与界面展示用
+    kind = "unknown"
 
     def __init__(self) -> None:
         self.usage = empty_usage()
@@ -62,20 +108,51 @@ class _UsageRecorder:
         """规则前置拦截一条（未调模型）。供 pipeline_metrics 统计规则省下的调用。"""
         self.usage["rule_drops"] = int(self.usage.get("rule_drops", 0)) + 1
 
-    def _record_usage(self, prompt_tokens=None, completion_tokens=None) -> None:
+    def _record_usage(self, prompt_tokens=None, completion_tokens=None,
+                      *, model: str = "") -> None:
         u = self.usage
         u["calls"] += 1
-        if prompt_tokens is None and completion_tokens is None:
-            return
         p = int(prompt_tokens or 0)
         c = int(completion_tokens or 0)
+        if prompt_tokens is None and completion_tokens is None:
+            _add_to_ledger(self.layer, 0, 0)
+            self._log_call(model, 0, 0, reported=False)
+            return
         u["prompt_tokens"] += p
         u["completion_tokens"] += c
         u["total_tokens"] += p + c
         u["reported"] = True
+        _add_to_ledger(self.layer, p, c)
+        self._log_call(model, p, c, reported=bool(p or c))
+
+    def _log_call(self, model: str, p: int, c: int, *, reported: bool) -> None:
+        """每次模型调用写一行结构化日志到 analysis.log（不刷 GUI 主日志）。
+
+        格式：``[LLM-CALL layer=<层> kind=<类型> model=<模型> prompt=<N>
+        completion=<M> total=<K>]``。跨机排障可 ``grep 'LLM-CALL'`` 看每次
+        调用送哪一层、花多少 token；FakeBackend 不发真实请求，不记台账噪声。
+        """
+        if self.layer == "fake":
+            return
+        try:
+            from localdigest import runlog
+            total = p + c
+            usage_txt = (f"prompt={p} completion={c} total={total}"
+                         if reported else "未返回用量")
+            runlog.detail(
+                f"[LLM-CALL layer={self.layer_label} kind={self.kind} "
+                f"model={model or getattr(self, 'model', '') or '-'} "
+                f"endpoint={self.endpoint or '-'} {usage_txt}]",
+                topic="analysis")
+        except Exception:  # noqa: BLE001 —— 日志绝不阻断判定
+            pass
 
 
 class OllamaBackend(_UsageRecorder):
+    layer = "local"
+    layer_label = "本地Ollama"
+    kind = "ollama"
+
     def __init__(self, endpoint: str = "http://127.0.0.1:11434", model: str = "qwen3.6:35b"):
         super().__init__()
         self.endpoint = normalize_endpoint(endpoint)
@@ -92,7 +169,8 @@ class OllamaBackend(_UsageRecorder):
         )
         if r.status_code < 400:
             data = r.json()
-            self._record_usage(data.get("prompt_eval_count"), data.get("eval_count"))
+            self._record_usage(data.get("prompt_eval_count"), data.get("eval_count"),
+                               model=m)
             return data["message"]["content"]
 
         detail = _error_detail(r)
@@ -112,7 +190,8 @@ class OllamaBackend(_UsageRecorder):
         if r.status_code >= 400:
             raise RuntimeError(f"Ollama {r.status_code}: {_error_detail(r)}")
         data = r.json()
-        self._record_usage(data.get("prompt_eval_count"), data.get("eval_count"))
+        self._record_usage(data.get("prompt_eval_count"), data.get("eval_count"),
+                           model=model)
         return data["response"]
 
 
@@ -140,6 +219,10 @@ def openai_chat_url(endpoint: str) -> str:
 
 
 class OpenAICompatBackend(_UsageRecorder):
+    layer = "api"
+    layer_label = "网络API"
+    kind = "openai_compat"
+
     def __init__(self, endpoint: str, model: str, api_key: str = "", timeout: float = 180.0):
         super().__init__()
         self.endpoint = normalize_endpoint(endpoint)
@@ -161,7 +244,8 @@ class OpenAICompatBackend(_UsageRecorder):
             raise RuntimeError(f"API {r.status_code}: {_error_detail(r)}")
         data = r.json()
         usage = data.get("usage") or {}
-        self._record_usage(usage.get("prompt_tokens"), usage.get("completion_tokens"))
+        self._record_usage(usage.get("prompt_tokens"), usage.get("completion_tokens"),
+                           model=model or self.model)
         choices = data.get("choices") or []
         if not choices:
             raise RuntimeError(f"API 返回空 choices：{data}")
@@ -173,6 +257,10 @@ class OpenAICompatBackend(_UsageRecorder):
 
 class FakeBackend(_UsageRecorder):
     """测试用：固定返回一段文本，不发网络请求（因此也没有 token 用量）。"""
+
+    layer = "fake"
+    layer_label = "测试"
+    kind = "fake"
 
     def __init__(self, response: str = "{}"):
         super().__init__()

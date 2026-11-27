@@ -1240,6 +1240,7 @@ class Backend(QObject):
         self._ai_usage: dict = {}            # 最近一次调用的 token 用量
         self._ai_calls = 0                   # 本次打开的会话累计调用次数
         self._ai_total_tokens = 0
+        self._usage_ledger: dict = {}        # 进程累计（本地/网络API 分开）
         self._runlog_only_errors = False
         self._runlog_search = ""
         self._runlog_level = ""
@@ -2460,6 +2461,12 @@ class Backend(QObject):
         if usage.get("calls"):
             self._ai_calls += int(usage["calls"])
             self._ai_total_tokens += int(usage.get("total_tokens") or 0)
+        # 进程台账（本地 / 网络 API 分开）供界面显示累计花费
+        try:
+            from localdigest.llm.backends import usage_ledger
+            self._usage_ledger = usage_ledger()
+        except Exception:  # noqa: BLE001
+            self._usage_ledger = {}
         self.aiUsageChanged.emit()
 
     @Property(str, notify=aiUsageChanged)
@@ -2478,6 +2485,27 @@ class Backend(QObject):
         if self._ai_calls <= 0:
             return ""
         return f"累计 {self._ai_calls} 次调用 · {self._ai_total_tokens} tokens"
+
+    @Property(str, notify=aiUsageChanged)
+    def aiUsageLedgerText(self) -> str:  # noqa: N802
+        """按层展示进程累计 token：本地 Ollama 与网络 API 分开。
+
+        后台扫描的 token 也进这份台账（后端每次调用都累加），因此这里能看到
+        手动分析之外的消耗；网络 API 的累计花费单独一行，便于评估成本。
+        """
+        ledger = getattr(self, "_usage_ledger", None) or {}
+        parts: list[str] = []
+        for layer, label in (("local", "本地模型"), ("api", "网络API")):
+            u = ledger.get(layer) or {}
+            calls = int(u.get("calls") or 0)
+            if not calls:
+                continue
+            tok = int(u.get("total_tokens") or 0)
+            if u.get("reported"):
+                parts.append(f"{label} {calls}次/{tok}tok")
+            else:
+                parts.append(f"{label} {calls}次(无用量)")
+        return " · ".join(parts)
 
     @Slot(str, str, result=str)
     def sendAnalysisToReview(self, group: str, sender: str) -> str:  # noqa: N802
