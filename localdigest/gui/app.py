@@ -129,7 +129,7 @@ def _tray_icon():
     if not icon.isNull():
         return icon
     pm = QPixmap(64, 64)
-    pm.fill(QColor(14, 165, 233))
+    pm.fill(QColor("#4C9A8A"))
     p = QPainter(pm)
     p.setRenderHint(QPainter.Antialiasing)
     p.setBrush(QColor("white"))
@@ -145,7 +145,7 @@ def _legacy_icon():
     if not icon.isNull():
         return icon
     pm = QPixmap(64, 64)
-    pm.fill(QColor(14, 165, 233))
+    pm.fill(QColor("#4C9A8A"))
     p = QPainter(pm)
     p.setRenderHint(QPainter.Antialiasing)
     p.setBrush(QColor("white"))

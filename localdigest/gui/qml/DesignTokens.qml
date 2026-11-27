@@ -1,51 +1,55 @@
 pragma Singleton
 import QtQuick
 
-// LocalDigest 2.0 设计基础（唯一权威源）
+// LocalDigest 设计基础（唯一权威源）
 //
-// 设计语言：Linear 的信息层级 + Notion 的内容组织 + macOS 的克制装饰。
+// 设计语言：Linear 的信息层级 + Notion 的内容组织 + macOS 的克制装饰；
+// 色彩换用「小安鱼篓 AnBasket」品牌手册的暖竹青 + 珊瑚橘体系，
+// 避开冷硬科技蓝，呼应「本地、温柔、把要紧事收进篓里」的产品气质。
 // 规则：
 // - 页面/组件不写颜色、字号、间距、圆角字面量；读 Theme（当前值）或
 //   DesignTokens（尺度常量）。
 // - 颜色按语义命名，不按色相命名；一个语义只保留一个值。
 // - 品牌色与可交互强调色分层：
-//     brand      = #0EA5E9，仅用于大面积品牌展示/图形/进度，不承载白字正文
-//     brandHover = #0284C7
-//     accent     = #0369A1，用于文字、图标、主按钮等需要 ≥4.5:1 的场景
-//   原因：#0EA5E9 压白字仅 2.77:1，#0284C7 压白字 4.10:1，都不满足
-//   WCAG 2.1 AA 正文要求；直接拿来当按钮底色会不可读。
+//     brand      = #4C9A8A（暖竹青），仅用于大面积品牌展示/图形/进度；
+//                  压白字仅 3.34:1，不承载白字正文。
+//     brandHover = #3E8578（竹青深，篓口内壁色）
+//     accent     = #2F6F63（加深的竹青），用于文字、图标、主按钮；
+//                  对白底 5.87:1、对暖米白底 5.22:1，满足 WCAG AA。
+//   珊瑚橘 #F08A5D 只作图形焦点（小鱼/到期提醒），压白字 2.47:1，
+//   不可当正文色；需要可读的暖色文字用 #A8471F 一类加深值。
 // - 色板按 WCAG 2.1 选值：
-//     正文（14px）对背景 ≥ 4.5:1；辅助文字（12px）同样 ≥ 4.5:1；
+//     正文（12px）对背景 ≥ 4.5:1；辅助文字（11px）同样 ≥ 4.5:1；
 //     仅装饰线条/图标允许 ≥ 3:1。可用 tools/qml_shell/contrast.py 复核。
-// - textTertiary(#94A3B8) 只用于 placeholder、禁用态、装饰性文字，
-//   不用于需要阅读的正文；需要可读的辅助文字用 faint。
+// - subtle 只用于 placeholder、禁用态、装饰性文字，不用于需要阅读的正文；
+//   需要可读的辅助文字用 faint。
 QtObject {
     id: tokens
 
     // ---------------------------------------------------------------- 调色板
     readonly property var lightPalette: ({
-        // 表面
+        // 表面：暖米白来自手册底色，保留白卡片以维持内容层级
         panelBg: "#FFFFFF",
         surface: "#FFFFFF",
-        surfaceSunken: "#F1F5F9",
-        surfaceHover: "#F8FAFC",
-        // 文字
-        textMain: "#1E293B",
-        muted: "#475569",
-        faint: "#64748B",
-        subtle: "#94A3B8",
+        surfaceSunken: "#F6F1E7",
+        surfaceHover: "#FBF8F2",
+        // 文字：墨青 #2F4F4A 作正文（8.98:1），暖调辅助色同样过 AA
+        textMain: "#2F4F4A",
+        muted: "#4A625D",
+        faint: "#5F736E",
+        subtle: "#93A29E",
         // 品牌（大面积展示/图形；不承载白字正文）
-        brand: "#0EA5E9",
-        brandHover: "#0284C7",
-        brandSoft: "#E0F2FE",
+        brand: "#4C9A8A",
+        brandHover: "#3E8578",
+        brandSoft: "#DCEDE8",
         // 可交互强调色（文字/图标/主按钮，AA 安全）
-        accent: "#0369A1",
-        accentHover: "#075985",
-        accentPressed: "#0C4A6E",
-        accentSoft: "#E0F2FE",
-        // 主按钮填充：比强调色浅一档，避免大面积深蓝显沉；白字仍可读。
-        buttonPrimary: "#0284C7",
-        buttonPrimaryHover: "#0369A1",
+        accent: "#2F6F63",
+        accentHover: "#255A50",
+        accentPressed: "#1D4941",
+        accentSoft: "#DCEDE8",
+        // 主按钮填充：加深竹青，白字 5.87:1
+        buttonPrimary: "#2F6F63",
+        buttonPrimaryHover: "#255A50",
         // 状态色：语义文字用深一档，亮色只用于填充/图标
         danger: "#DC2626",
         dangerBg: "#FEF2F2",
@@ -55,34 +59,35 @@ QtObject {
         warning: "#B45309",
         warningBg: "#FFFBEB",
         warningBright: "#D97706",
-        info: "#0369A1",
-        infoBg: "#EFF6FF",
-        // 边框/焦点/投影
-        border: "#E2E8F0",
-        borderStrong: "#CBD5E1",
-        focusRing: "#0284C7",
-        shadow: "#0F172A",
-        scrim: "#0F172A66"
+        info: "#2F6F63",
+        infoBg: "#EAF4F1",
+        // 边框/焦点/投影：暖灰米色边线，来自手册 #E7DECD
+        border: "#E7DECD",
+        borderStrong: "#D4C7B2",
+        focusRing: "#2F6F63",
+        shadow: "#2F4F4A",
+        scrim: "#2F4F4A66"
     })
 
     readonly property var darkPalette: ({
-        panelBg: "#0F172A",
-        surface: "#1E293B",
-        surfaceSunken: "#0B1220",
-        surfaceHover: "#243247",
-        textMain: "#F1F5F9",
-        muted: "#CBD5E1",
-        faint: "#94A3B8",
-        subtle: "#64748B",
-        brand: "#38BDF8",
-        brandHover: "#7DD3FC",
-        brandSoft: "#0C4A6E",
-        accent: "#7DD3FC",
-        accentHover: "#38BDF8",
-        accentPressed: "#0EA5E9",
-        accentSoft: "#0C4A6E",
-        buttonPrimary: "#7DD3FC",
-        buttonPrimaryHover: "#38BDF8",
+        // 深色：墨青底而非深蓝，与浅色同一色相家族
+        panelBg: "#14211F",
+        surface: "#1E302C",
+        surfaceSunken: "#0D1917",
+        surfaceHover: "#263B36",
+        textMain: "#EAF3F0",
+        muted: "#C3D5D0",
+        faint: "#9DB3AD",
+        subtle: "#6E847F",
+        brand: "#5FB7A6",
+        brandHover: "#8FD3C6",
+        brandSoft: "#1B3A35",
+        accent: "#8FD3C6",
+        accentHover: "#B5E5DB",
+        accentPressed: "#5FB7A6",
+        accentSoft: "#1B3A35",
+        buttonPrimary: "#8FD3C6",
+        buttonPrimaryHover: "#B5E5DB",
         danger: "#FCA5A5",
         dangerBg: "#3F1D1D",
         success: "#86EFAC",
@@ -91,11 +96,11 @@ QtObject {
         warning: "#FCD34D",
         warningBg: "#3D2E12",
         warningBright: "#FBBF24",
-        info: "#7DD3FC",
-        infoBg: "#122B45",
-        border: "#334155",
-        borderStrong: "#475569",
-        focusRing: "#38BDF8",
+        info: "#8FD3C6",
+        infoBg: "#152E2A",
+        border: "#2C423D",
+        borderStrong: "#3E5751",
+        focusRing: "#8FD3C6",
         shadow: "#000000",
         scrim: "#99000000"
     })

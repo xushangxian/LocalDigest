@@ -1,0 +1,29 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 200 200">
+  <!-- 消息波纹：三条渐细，代表群聊消息流 -->
+  <g fill="none" stroke-linecap="round" stroke-linejoin="round" stroke="#A8D8D0">
+    <path d="M22 26C30 16 38 36 46 26C54 16 62 36 70 26" stroke-width="6"/>
+    <path d="M28 46C35 37 42 55 49 46C56 37 63 55 70 46" stroke-width="5"/>
+    <path d="M32 64C38 56 44 72 50 64C56 56 62 72 68 64" stroke-width="4"/>
+  </g>
+  <!-- 小鱼：珊瑚橘焦点，自右上斜游入篓口 -->
+  <g transform="translate(140 30) rotate(126)">
+    <path d="M-14 0C-14-8 -4-15 8-15C18-15 26-8 26 0C26 8 18 15 8 15C-4 15 -14 8 -14 0Z" fill="#F08A5D"/>
+    <path d="M-11 0L-29-12C-33-5 -33 5 -29 12Z" fill="#F08A5D"/>
+    <circle cx="14" cy="-3.6" r="3.1" fill="#2F4F4A"/>
+  </g>
+  <!-- 篓口内壁 -->
+  <ellipse cx="100" cy="88" rx="54" ry="18" fill="#3E8578"/>
+  <!-- 篓身 -->
+  <path d="M46 88C44 128 62 172 100 174C138 172 156 128 154 88Z" fill="#4C9A8A"/>
+  <!-- 编织纹：四条弧线，缩略后仍干净 -->
+  <g fill="none" stroke-linecap="round" opacity=".5" stroke="#F6F1E7">
+    <path d="M52 112C76 122 124 122 148 112" stroke-width="6"/>
+    <path d="M58 138C80 146 120 146 142 138" stroke-width="6"/>
+    <path d="M78 96C72 126 74 152 84 168" stroke-width="5"/>
+    <path d="M122 96C128 126 126 152 116 168" stroke-width="5"/>
+  </g>
+  <!-- 篓口 -->
+  <ellipse cx="100" cy="88" rx="54" ry="18" fill="none" stroke="#2F4F4A" stroke-width="9"/>
+  <!-- 托底弧线 -->
+  <path d="M64 184C84 192 116 192 136 184" fill="none" stroke-linecap="round" stroke="#A8D8D0" stroke-width="7"/>
+</svg>

@@ -63,7 +63,7 @@ def _make_icon() -> QIcon:
             return icon
     # 回退：资源缺失时画一个同品牌色的圆角方底（不至于退回默认 Qt 图标）
     pm = QPixmap(64, 64)
-    pm.fill(QColor(14, 165, 233))
+    pm.fill(QColor("#4C9A8A"))
     p = QPainter(pm)
     p.setRenderHint(QPainter.Antialiasing)
     p.setBrush(QColor("white"))

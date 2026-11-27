@@ -16,6 +16,8 @@ logs/
 
 # 开发探针截图产物
 tools/qml_pages/*_shot.png
+output/
+tools/brand_icons/preview.png
 
 # 本地工作区与工具缓存
 .workbuddy/

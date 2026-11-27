@@ -1253,7 +1253,7 @@ class Backend(QObject):
         self._settings: dict = {}           # 设置页最近一次读取的完整快照
         self._account_info = ""
         self._bg_color = "#ffffff"
-        self._accent = "#0369A1"
+        self._accent = "#2F6F63"
         self._font_size = 12
         self._opacity = 0.97
         self._always_on_top = False

@@ -33,7 +33,7 @@ QtObject {
     // 强调色上的文字（浅色主题为白，深色主题为深墨）。
     property color onAccent: isDark ? "#0B0E15" : "#FFFFFF"
     // 品牌亮色底上的文字：白字会低于 AA，今日格子使用深墨色。
-    property color onBrand: isDark ? "#0B1220" : "#082F49"
+    property color onBrand: isDark ? "#0B1220" : "#142B27"
 
     property color textMain: palette.textMain
     property color muted: palette.muted

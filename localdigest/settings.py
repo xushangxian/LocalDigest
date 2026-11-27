@@ -322,7 +322,7 @@ def get_appearance() -> dict:
     return {
         "bg_color": env.get("bg_color", "#ffffff"),
         "opacity": max(0.1, min(1.0, opacity)),
-        "accent": env.get("accent", "#0369A1"),
+        "accent": env.get("accent", "#2F6F63"),
         "font_size": max(12, min(20, font_size)),
     }
 

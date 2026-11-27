@@ -97,7 +97,7 @@ class BrandMark(QLabel):
         else:
             self.setText(text)
             self.setStyleSheet(
-                "background:#0EA5E9; color:#FFFFFF; border-radius:9px;"
+                "background:#4C9A8A; color:#FFFFFF; border-radius:9px;"
                 "font-size:14px; font-weight:700;")
 
 

@@ -281,9 +281,9 @@ Item {
         switch (emptyKind()) {
         case "search": return "没有找到匹配的任务"
         case "done": return "还没有已完成的任务"
-        case "active": return "暂无进行中的任务"
-        case "loading": return "加载中…"
-        default: return "暂无任何任务"
+        case "active": return "篓子还空着，等消息游进来～"
+        case "loading": return "小鱼正在捞消息…"
+        default: return "篓子还空着，等消息游进来～"
         }
     }
 
