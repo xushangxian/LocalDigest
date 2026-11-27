@@ -178,6 +178,58 @@ def _approve_correction(conn, row, message_key: str, target_id: str,
             "updated": True, "old_due": old_due, "new_due": new_due}
 
 
+def _approve_modification(conn, row, message_key: str, target_id: str,
+                          acct: str) -> dict | None:
+    """批准一条「修改」判定：更新原待办的标题/要点/时间，不新建。
+
+    与改期路径的区别：修改可能同时改变标题与要点，而不只是截止时间；
+    新消息原文同样追加进证据链，便于回溯。目标已被删除则返回 None，
+    由 approve() 退回普通建新路径，不丢判定。
+    """
+    from localdigest.llm.pipeline import _append_change_note
+
+    todo = conn.execute(
+        "SELECT id, title, due_at, note FROM todos WHERE id=? AND removed=0",
+        (target_id,)).fetchone()
+    if todo is None:
+        return None
+
+    import time as _time
+    try:
+        from datetime import datetime
+        msg_time = datetime.fromisoformat(
+            row["analyzed_at"].replace("Z", "+00:00")).timestamp()
+    except Exception:  # noqa: BLE001
+        msg_time = _time.time()
+
+    base = todo["note"] or ""
+    fresh = (row["note"] or "").strip()
+    if fresh and fresh not in base:
+        base = f"{fresh}；{base}".strip("；")
+    new_note = _append_change_note(
+        base, todo["due_at"], row["due_at"] or None,
+        source_text=row["content"] or "", msg_time=msg_time)
+    new_title = (row["title"] or "").strip() or (todo["title"] or "")
+
+    conn.execute(
+        "UPDATE todos SET title=?, due_at=?, note=?, updated_at=datetime('now') "
+        "WHERE id=?",
+        (new_title, row["due_at"] or None, new_note, target_id))
+    conn.execute(
+        "UPDATE analysis_log SET result='approved', todo_id=? WHERE message_key=?",
+        (target_id, message_key))
+    try:
+        conn.execute(
+            "INSERT INTO todo_message_links(todo_id, message_key, account, role) "
+            "VALUES (?,?,?,'correction')",
+            (target_id, message_key, acct))
+    except Exception:  # noqa: BLE001 —— 老库无表则跳过
+        pass
+    conn.commit()
+    return {"ok": True, "todo_id": target_id, "title": new_title,
+            "updated": True, "modification": True}
+
+
 def approve(message_key: str, title: str | None = None) -> dict:
     """批准一条判定 → 建待办（按 request_hash 去重），result→approved。
 
@@ -205,6 +257,15 @@ def approve(message_key: str, title: str | None = None) -> dict:
                      else None)
         if is_corr and target_id:
             result = _approve_correction(conn, row, message_key, target_id, acct)
+            if result is not None:
+                return result
+            # 目标待办已不存在 → 落到下面的普通建新路径
+
+        # ---- 修改关联项：批准 = 更新原待办（标题/要点/时间），不新建 ----------
+        change_type = str(row["change_type"] or "") if "change_type" in keys else ""
+        mod_target = (row["target_key"] if "target_key" in keys else None)
+        if change_type == "modification" and mod_target:
+            result = _approve_modification(conn, row, message_key, mod_target, acct)
             if result is not None:
                 return result
             # 目标待办已不存在 → 落到下面的普通建新路径

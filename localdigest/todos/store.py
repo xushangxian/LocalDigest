@@ -68,7 +68,9 @@ CREATE TABLE IF NOT EXISTS analysis_log (
     name_list_matches TEXT DEFAULT '[]',
     name_list_summary TEXT DEFAULT '',
     event_day TEXT,
-    is_signup INTEGER DEFAULT 0
+    is_signup INTEGER DEFAULT 0,
+    change_type TEXT DEFAULT '',
+    target_key TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_analysis_log_time ON analysis_log(analyzed_at);
 
@@ -172,6 +174,11 @@ MIGRATIONS = [
     # P0-7：屏蔽/反馈增加稳定的消息身份键，措辞漂移后仍能命中
     "ALTER TABLE blocked_hashes ADD COLUMN source_message_key TEXT",
     "ALTER TABLE feedback ADD COLUMN source_message_key TEXT",
+    # 修改关联：change_type='modification' 表示这条判定是对既有事项的修改，
+    # target_key 指向被修改的待办 id（已审批）或原审批行 message_key（未审批）。
+    # 不建索引（老库缺列时建索引会让启动崩溃），只做幂等补列。
+    "ALTER TABLE analysis_log ADD COLUMN change_type TEXT DEFAULT ''",
+    "ALTER TABLE analysis_log ADD COLUMN target_key TEXT",
 ]
 
 

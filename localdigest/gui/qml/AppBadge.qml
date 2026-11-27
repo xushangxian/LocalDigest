@@ -8,6 +8,11 @@ Rectangle {
 
     property string text: ""
     property string tone: "neutral"   // neutral | accent | success | warning | danger
+    // >0 时文字超出该宽度显示省略号；-1 表示不限制（保持原有行为）
+    property int maxTextWidth: -1
+
+    readonly property int _textWidth: maxTextWidth > 0
+        ? Math.min(label.implicitWidth, maxTextWidth) : label.implicitWidth
 
     readonly property color _fg: {
         switch (tone) {
@@ -28,18 +33,21 @@ Rectangle {
         }
     }
 
-    implicitWidth: label.implicitWidth + Theme.spacingMd
+    implicitWidth: badge._textWidth + Theme.spacingMd
     implicitHeight: 20
     radius: Theme.radiusSmall
     color: _bg
+    clip: true
 
     Text {
         id: label
         anchors.centerIn: parent
+        width: badge._textWidth
         text: badge.text
         color: badge._fg
         font.family: Theme.fontFamily
         font.pixelSize: Theme.fontSizeSmall
         font.weight: Theme.fontWeightMedium
+        elide: badge.maxTextWidth > 0 ? Text.ElideRight : Text.ElideNone
     }
 }

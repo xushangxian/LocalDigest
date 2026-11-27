@@ -1123,6 +1123,98 @@ def mark_needs_review(conn: sqlite3.Connection, msg: Message) -> None:
     conn.commit()
 
 
+def find_related_existing(conn: sqlite3.Connection, acct: str, group: str,
+                          title: str) -> dict | None:
+    """找同事件已存在的项（已审批待办 / 未审批判定），供修改分流用。
+
+    返回 ``{"kind": "todo"|"pending", "key": str, "similarity": float}``，
+    找不到返回 None。已审批优先（notice_events 索引 + 同群待办标题相似），
+    其次待审批队列（同群 pending_approval）。相似度用全局阈值二次校验；
+    归一后不足 3 字直接放弃，避免「通知」「参会」这类泛词误并不同事项。
+    """
+    norm = _normalized_event_title(title)
+    if len(norm) < 3:
+        return None
+    threshold = title_similarity_threshold()
+
+    # 1) 已审批：先走 notice_events 索引，再退回同群 agent 待办标题相似
+    try:
+        ekey = _event_key(acct, group, title)
+        row = conn.execute(
+            "SELECT current_todo_id FROM notice_events WHERE event_key=? AND account=?",
+            (ekey, acct)).fetchone()
+        if row and row[0]:
+            todo = conn.execute(
+                "SELECT id FROM todos WHERE id=? AND removed=0", (row[0],)).fetchone()
+            if todo:
+                return {"kind": "todo", "key": todo["id"], "similarity": 1.0}
+    except sqlite3.OperationalError:
+        pass
+    try:
+        rows = conn.execute(
+            "SELECT id, title FROM todos WHERE removed=0 AND account=? "
+            "AND source_group=? ORDER BY rowid DESC LIMIT 60",
+            (acct, group)).fetchall()
+    except sqlite3.OperationalError:
+        rows = []
+    for r in rows:
+        t = _normalized_event_title(r["title"] or "")
+        if len(t) < 3:
+            continue
+        ratio = difflib.SequenceMatcher(None, norm, t).ratio()
+        if ratio >= threshold:
+            return {"kind": "todo", "key": r["id"], "similarity": ratio}
+
+    # 2) 未审批：同群 pending_approval 行标题相似
+    try:
+        rows = conn.execute(
+            "SELECT message_key, title FROM analysis_log "
+            "WHERE result='pending_approval' AND group_name=? AND account=? "
+            "ORDER BY analyzed_at DESC LIMIT 60",
+            (group, acct)).fetchall()
+    except sqlite3.OperationalError:
+        return None
+    for r in rows:
+        t = _normalized_event_title(r["title"] or "")
+        if len(t) < 3:
+            continue
+        ratio = difflib.SequenceMatcher(None, norm, t).ratio()
+        if ratio >= threshold:
+            return {"kind": "pending", "key": r["message_key"], "similarity": ratio}
+    return None
+
+
+def _merge_pending_analysis(conn: sqlite3.Connection, message_key: str,
+                            op: dict, msg: Message) -> bool:
+    """把新通知并进已有审批消息，不新增一条审批项。
+
+    原审批行的身份（message_key）保持不变，只更新标题/要点/截止时间；
+    新消息原文以「—— 修改 <时间> ——」分隔追加到 content，审批时能看到
+    完整证据链。返回 False 表示原行已消失，调用方应退回普通新建路径。
+    """
+    row = conn.execute(
+        "SELECT content, note FROM analysis_log WHERE message_key=?",
+        (message_key,)).fetchone()
+    if row is None:
+        return False
+    stamp = datetime.now().strftime("%Y-%m-%d %H:%M")
+    fresh = (msg.text or "").strip()
+    old = (row["content"] or "").strip()
+    if fresh and fresh not in old:
+        merged = f"{old}\n—— 修改 {stamp} ——\n{fresh}" if old else fresh
+    else:
+        merged = old
+    note = str(op.get("note") or "").strip() or str(row["note"] or "")
+    conn.execute(
+        "UPDATE analysis_log SET title=?, note=?, due_at=?, content=?, "
+        "request_hash=?, analyzed_at=? WHERE message_key=?",
+        (op.get("title") or "", note, op.get("due_at") or None, merged,
+         op.get("request_hash") or "", datetime.now(timezone.utc).isoformat(),
+         message_key))
+    conn.commit()
+    return True
+
+
 def _record_analysis(conn: sqlite3.Connection, msg: Message, group_name: str,
                      analysis: dict, result: str, todo_id: str | None,
                      key: str | None = None, request_hash: str | None = None,
@@ -1492,6 +1584,8 @@ def apply_notices(conn: sqlite3.Connection, msg: Message, notices: list[dict],
         result = "ignored"
         todo_id = None
         correction_target_id: str | None = None
+        change_type = ""
+        target_key: str | None = None
         if auto_approve:
             result = upsert_notice_todo(conn, op)
             if result == "created":
@@ -1508,19 +1602,31 @@ def apply_notices(conn: sqlite3.Connection, msg: Message, notices: list[dict],
                 todo_id = row[0] if row else None
         else:
             result = "pending_approval"
-            # 手动审批模式：改期项先查出它要更新哪条既有待办，连同原文一起归档。
-            # approve() 读到 correction_target_id 后会走归并更新而非新建待办。
+            acct = _account()
+            group = op.get("source_group", "")
+            norm = _normalized_event_title(op.get("title", ""))
+
             if op.get("is_correction"):
+                # 改期链路：保持原行为，approve() 走归并更新原待办。
                 try:
-                    acct = _account()
-                    group = op.get("source_group", "")
-                    norm = _normalized_event_title(op.get("title", ""))
                     ekey = _event_key(acct, group, op.get("title", ""))
                     found = _find_event_todo(conn, ekey, acct, group, norm)
                     if found:
                         correction_target_id = found[0]
                 except Exception:  # noqa: BLE001 —— 查不到就当普通审批项处理
                     pass
+            else:
+                # 修改分流：排除 is_correction，避免与改期语义冲突。
+                rel = find_related_existing(conn, acct, group, op.get("title", ""))
+                if rel and rel["kind"] == "pending":
+                    # 原项未审批 → 直接改原审批消息，本条不再写 analysis_log
+                    if _merge_pending_analysis(conn, rel["key"], op, msg):
+                        results.append("merged_into_pending")
+                        continue
+                elif rel and rel["kind"] == "todo":
+                    # 原项已审批成待办 → 生成标注「修改」的审批项，批准时更新原待办
+                    change_type = "modification"
+                    target_key = rel["key"]
 
         _record_analysis(
             conn, msg, group_name,
@@ -1544,6 +1650,15 @@ def apply_notices(conn: sqlite3.Connection, msg: Message, notices: list[dict],
             result, todo_id,
             key=op["operation_id"], request_hash=op["request_hash"],
             correction_target_id=correction_target_id)
+        if change_type and target_key:
+            # 标记「修改」审批项：批准后更新原待办而非新建（老库缺列则降级为普通项）
+            try:
+                conn.execute(
+                    "UPDATE analysis_log SET change_type=?, target_key=? WHERE message_key=?",
+                    (change_type, target_key, op["operation_id"]))
+                conn.commit()
+            except sqlite3.OperationalError:
+                pass
         results.append(result)
     return results
 

@@ -575,6 +575,8 @@ def build_approval_record(item: dict) -> dict:
         "importance_text": fmt.IMPORTANCE_NAMES.get(
             str(item.get("importance") or "mid"), "中"),
         "when": str(item.get("analyzed_at") or ""),
+        # 修改关联：'modification' 表示这条是对既有待办的修改（批准时更新原待办）
+        "change_type": str(item.get("change_type") or ""),
         # 真实 result 值：pending_approval 或（P0-6）needs_review 变更待恢复。
         "status": str(item.get("result") or "pending_approval"),
         **_identity_display(item),
@@ -612,6 +614,7 @@ class ApprovalsModel(QAbstractListModel):
     NameListToneRole = Qt.UserRole + 19
     NameListMatchesRole = Qt.UserRole + 20
     NameListSummaryRole = Qt.UserRole + 21
+    ChangeTypeRole = Qt.UserRole + 22
 
     _ROLES = {
         MessageKeyRole: b"messageKey",
@@ -635,6 +638,7 @@ class ApprovalsModel(QAbstractListModel):
         NameListToneRole: b"nameListTone",
         NameListMatchesRole: b"nameListMatches",
         NameListSummaryRole: b"nameListSummary",
+        ChangeTypeRole: b"changeType",
     }
 
     def __init__(self, parent=None) -> None:
@@ -673,6 +677,7 @@ class ApprovalsModel(QAbstractListModel):
             self.NameListToneRole: row["name_list_tone"],
             self.NameListMatchesRole: row["name_list_matches"],
             self.NameListSummaryRole: row["name_list_summary"],
+            self.ChangeTypeRole: row["change_type"],
         }.get(role)
 
     def set_rows(self, items: list[dict]) -> bool:
@@ -2448,6 +2453,11 @@ class Backend(QObject):
     def analysisReady(self) -> int:  # noqa: N802
         return len(self._ai_analysis)
 
+    @Slot()
+    def refreshUsage(self) -> None:  # noqa: N802
+        """刷新 token 快照（供窗口定时器轮询后台扫描的累计消耗）。"""
+        self._note_usage()
+
     def _note_usage(self) -> None:
         """记录最近一次模型的 token 用量（后端不返回时也是空 dict）。"""
         usage: dict = {}
@@ -2490,21 +2500,22 @@ class Backend(QObject):
     def aiUsageLedgerText(self) -> str:  # noqa: N802
         """按层展示进程累计 token：本地 Ollama 与网络 API 分开。
 
-        后台扫描的 token 也进这份台账（后端每次调用都累加），因此这里能看到
-        手动分析之外的消耗；网络 API 的累计花费单独一行，便于评估成本。
+        后台扫描的 token 也进这份台账（后端每次调用都累加）；窗口定时器调用
+        refreshUsage() 把快照同步过来，因此这里能看到手动分析之外的消耗。
+        即使尚未发生任何调用也返回 0 次占位，保证界面上始终有一行可读数字。
         """
         ledger = getattr(self, "_usage_ledger", None) or {}
         parts: list[str] = []
         for layer, label in (("local", "本地模型"), ("api", "网络API")):
             u = ledger.get(layer) or {}
             calls = int(u.get("calls") or 0)
-            if not calls:
-                continue
             tok = int(u.get("total_tokens") or 0)
-            if u.get("reported"):
+            if calls and u.get("reported"):
                 parts.append(f"{label} {calls}次/{tok}tok")
-            else:
+            elif calls:
                 parts.append(f"{label} {calls}次(无用量)")
+            else:
+                parts.append(f"{label} 0次")
         return " · ".join(parts)
 
     @Slot(str, str, result=str)

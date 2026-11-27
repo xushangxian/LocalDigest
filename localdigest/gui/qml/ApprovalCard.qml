@@ -30,6 +30,7 @@ Item {
     required property string identitySnapshot
     required property string nameListText
     required property string nameListTone
+    required property string changeType
     property var bridge
     property bool animate: true
     property bool selected: false
@@ -159,6 +160,11 @@ Item {
                 visible: card.nameListText !== ""
                 text: card.nameListText
                 tone: card.nameListTone !== "" ? card.nameListTone : "neutral"
+            }
+            AppBadge {
+                visible: card.changeType === "modification"
+                text: "修改"
+                tone: "warning"
             }
             Text {
                 text: card.dueText !== "" ? ("截止 " + card.dueText) : "无截止时间"

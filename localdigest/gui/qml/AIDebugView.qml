@@ -169,153 +169,176 @@ Item {
         }
 
         // ------------------------------------------------ 模型配置条
+        // 两行布局：上行模型身份/API 状态，下行 token 累计（始终可见）。
+        // 窄窗口下模型名、badge、连接状态都用省略号收敛，不再互相覆盖。
         Rectangle {
             id: modelBar
             objectName: "aiModelBar"
             Layout.fillWidth: true
-            Layout.preferredHeight: 56
+            Layout.preferredHeight: 82
             radius: Theme.radiusCard
             color: Theme.surface
             border.width: 1
             border.color: Theme.border
 
-            RowLayout {
+            ColumnLayout {
                 anchors.fill: parent
                 anchors.leftMargin: Theme.cardPadding
                 anchors.rightMargin: Theme.cardPadding
-                spacing: Theme.spacingMd
+                anchors.topMargin: 7
+                anchors.bottomMargin: 7
+                spacing: 4
 
-                Rectangle {
-                    Layout.preferredWidth: 34
-                    Layout.preferredHeight: 34
-                    radius: Theme.radiusControl
-                    color: Theme.accentSoft
-
-                    AppIcon {
-                        anchors.centerIn: parent
-                        name: "ai"
-                        color: Theme.accent
-                    }
-                }
-
-                ColumnLayout {
+                // 上行：模型身份 + 连接状态
+                RowLayout {
                     Layout.fillWidth: true
-                    Layout.minimumWidth: 0
-                    spacing: 2
+                    Layout.fillHeight: true
+                    spacing: Theme.spacingMd
 
-                    RowLayout {
+                    Rectangle {
+                        Layout.preferredWidth: 28
+                        Layout.preferredHeight: 28
+                        radius: Theme.radiusControl
+                        color: Theme.accentSoft
+
+                        AppIcon {
+                            anchors.centerIn: parent
+                            name: "ai"
+                            color: Theme.accent
+                        }
+                    }
+
+                    ColumnLayout {
                         Layout.fillWidth: true
-                        spacing: Theme.spacingSm
+                        Layout.minimumWidth: 0
+                        spacing: 1
+
+                        RowLayout {
+                            Layout.fillWidth: true
+                            spacing: Theme.spacingSm
+
+                            Text {
+                                Layout.fillWidth: true
+                                Layout.minimumWidth: 0
+                                text: root.bridge ? root.bridge.aiModelName : ""
+                                color: Theme.textMain
+                                font.family: Theme.fontFamily
+                                font.pixelSize: Theme.fontSizeBody
+                                font.weight: Theme.fontWeightSemibold
+                                elide: Text.ElideRight
+                            }
+                            AppBadge {
+                                visible: text !== ""
+                                text: root.bridge ? root.bridge.aiModelBadge : ""
+                                tone: "neutral"
+                                maxTextWidth: 128
+                            }
+                        }
 
                         Text {
-                            Layout.maximumWidth: 260
-                            text: root.bridge ? root.bridge.aiModelName : ""
-                            color: Theme.textMain
+                            Layout.fillWidth: true
+                            Layout.minimumWidth: 0
+                            text: root.bridge ? ("Endpoint · " + root.bridge.aiEndpoint) : ""
+                            color: Theme.faint
                             font.family: Theme.fontFamily
-                            font.pixelSize: Theme.fontSizeBody
-                            font.weight: Theme.fontWeightSemibold
-                            elide: Text.ElideRight
-                        }
-                        AppBadge {
-                            visible: text !== ""
-                            text: root.bridge ? root.bridge.aiModelBadge : ""
-                            tone: "neutral"
+                            font.pixelSize: Theme.fontSizeAux
+                            elide: Text.ElideMiddle
                         }
                     }
 
-                    Text {
-                        Layout.fillWidth: true
-                        text: root.bridge ? ("Endpoint · " + root.bridge.aiEndpoint) : ""
-                        color: Theme.faint
-                        font.family: Theme.fontFamily
-                        font.pixelSize: Theme.fontSizeAux
-                        elide: Text.ElideMiddle
+                    Rectangle {
+                        Layout.preferredWidth: 1
+                        Layout.preferredHeight: 28
+                        color: Theme.border
                     }
-                }
 
-                Rectangle {
-                    Layout.preferredWidth: 1
-                    Layout.preferredHeight: 34
-                    color: Theme.border
-                }
+                    ColumnLayout {
+                        Layout.preferredWidth: 116
+                        spacing: 1
 
-                ColumnLayout {
-                    Layout.preferredWidth: 190
-                    spacing: 2
-
-                    Text {
-                        text: "API 状态"
-                        color: Theme.faint
-                        font.family: Theme.fontFamily
-                        font.pixelSize: Theme.fontSizeCaption
-                    }
-                    RowLayout {
-                        Layout.fillWidth: true
-                        spacing: 6
-
-                        Rectangle {
-                            Layout.preferredWidth: 7
-                            Layout.preferredHeight: 7
-                            radius: 4
-                            color: root.connectionState === "ok" ? Theme.success
-                                 : root.connectionState === "fail" ? Theme.danger
-                                 : root.connectionState === "testing" ? Theme.warning
-                                 : Theme.subtle
+                        Text {
+                            text: "API 状态"
+                            color: Theme.faint
+                            font.family: Theme.fontFamily
+                            font.pixelSize: Theme.fontSizeCaption
                         }
-                        AppBadge {
-                            text: root.connectionText()
-                            tone: root.connectionTone()
+                        RowLayout {
+                            Layout.fillWidth: true
+                            spacing: 6
+
+                            Rectangle {
+                                Layout.preferredWidth: 7
+                                Layout.preferredHeight: 7
+                                radius: 4
+                                color: root.connectionState === "ok" ? Theme.success
+                                     : root.connectionState === "fail" ? Theme.danger
+                                     : root.connectionState === "testing" ? Theme.warning
+                                     : Theme.subtle
+                            }
+                            AppBadge {
+                                text: root.connectionText()
+                                tone: root.connectionTone()
+                                maxTextWidth: 84
+                            }
                         }
                     }
-                }
 
-                AppButton {
-                    objectName: "testConnectionButton"
-                    text: root.connectionState === "testing" ? "检测中…" : "检测连接"
-                    variant: "secondary"
-                    enabled: root.connectionState !== "testing"
-                    onClicked: {
-                        if (!root.bridge) return
-                        root.connectionState = "testing"
-                        root.connectionMessage = ""
-                        root.bridge.testCurrentAiConnection()
+                    AppButton {
+                        objectName: "testConnectionButton"
+                        text: root.connectionState === "testing" ? "检测中…" : "检测连接"
+                        variant: "secondary"
+                        enabled: root.connectionState !== "testing"
+                        onClicked: {
+                            if (!root.bridge) return
+                            root.connectionState = "testing"
+                            root.connectionMessage = ""
+                            root.bridge.testCurrentAiConnection()
+                        }
                     }
                 }
 
-                ColumnLayout {
-                    visible: root.bridge && (root.bridge.aiUsageText !== ""
-                                             || root.bridge.aiUsageLedgerText !== "")
-                    Layout.preferredWidth: 170
-                    spacing: 2
+                // 下行：token 消耗（按层拆分，含后台扫描；始终显示）
+                RowLayout {
+                    Layout.fillWidth: true
+                    Layout.preferredHeight: 16
+                    spacing: Theme.spacingSm
 
                     Text {
-                        objectName: "aiUsageText"
-                        Layout.fillWidth: true
-                        text: root.bridge ? root.bridge.aiUsageText : ""
-                        color: Theme.textMain
-                        font.family: Theme.fontFamily
-                        font.pixelSize: Theme.fontSizeSmall
-                        elide: Text.ElideRight
-                    }
-                    Text {
-                        objectName: "aiUsageTotalText"
-                        Layout.fillWidth: true
-                        text: root.bridge ? root.bridge.aiUsageTotalText : ""
-                        color: Theme.faint
+                        text: "TOKEN"
+                        color: Theme.accent
                         font.family: Theme.fontFamily
                         font.pixelSize: Theme.fontSizeCaption
-                        elide: Text.ElideRight
+                        font.weight: Theme.fontWeightSemibold
                     }
                     Text {
                         objectName: "aiUsageLedgerText"
                         Layout.fillWidth: true
+                        Layout.minimumWidth: 0
                         text: root.bridge ? root.bridge.aiUsageLedgerText : ""
+                        color: Theme.textMain
+                        font.family: Theme.fontFamily
+                        font.pixelSize: Theme.fontSizeCaption
+                        elide: Text.ElideRight
+                        HoverHandler { id: usageHover }
+                        ToolTip.text: "本地模型与网络 API 的进程累计消耗（含后台扫描）"
+                        ToolTip.visible: usageHover.hovered && text !== ""
+                    }
+                    Text {
+                        objectName: "aiUsageText"
+                        Layout.maximumWidth: 220
+                        text: root.bridge ? root.bridge.aiUsageText : ""
                         color: Theme.faint
                         font.family: Theme.fontFamily
                         font.pixelSize: Theme.fontSizeCaption
                         elide: Text.ElideRight
-                        ToolTip.text: "本地模型与网络 API 的进程累计消耗（含后台扫描）"
-                        ToolTip.visible: hovered && text !== ""
+                    }
+                    Text {
+                        objectName: "aiUsageTotalText"
+                        visible: text !== ""
+                        text: root.bridge ? root.bridge.aiUsageTotalText : ""
+                        color: Theme.faint
+                        font.family: Theme.fontFamily
+                        font.pixelSize: Theme.fontSizeCaption
                     }
                 }
             }
