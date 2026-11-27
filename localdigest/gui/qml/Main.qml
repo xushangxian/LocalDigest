@@ -26,10 +26,15 @@ Item {
     // 窗口宽度不足时自动进入图标模式，避免主内容被挤压。
     readonly property bool sidebarCollapsed: width < 900
 
+    // 审批待办数 → 侧边栏角标（展开显数字、收起显红点）。
+    // QML 只读取 bridge.pendingCount；刷新由 Python 侧窗口定时器与各页触发。
+    property int approvalCount: root.bridge ? root.bridge.pendingCount : 0
+
     readonly property var navItems: [
         { key: "todos", label: "待办", icon: "list" },
         { key: "calendar", label: "日历", icon: "calendar" },
-        { key: "approval", label: "审批", icon: "approval" },
+        { key: "approval", label: "审批", icon: "approval",
+          badge: root.approvalCount > 0 ? String(root.approvalCount) : "" },
         { key: "ai", label: "AI 调试", icon: "ai" },
         { key: "runlog", label: "运行日志", icon: "terminal" },
         { key: "settings", label: "设置", icon: "settings" }

@@ -1,5 +1,6 @@
 pragma ComponentBehavior: Bound
 import QtQuick
+import QtQuick.Controls
 import QtQuick.Layouts
 
 // AI 调试工作台：模型配置条 + 通知分析 / 对话双栏 + 可折叠提示词编辑器。

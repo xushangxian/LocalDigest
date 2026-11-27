@@ -22,7 +22,7 @@ import ctypes
 from ctypes import wintypes
 from pathlib import Path
 
-from PySide6.QtCore import QObject, Qt, Signal
+from PySide6.QtCore import QObject, QTimer, Qt, Signal
 from PySide6.QtGui import QColor, QIcon, QPainter, QPixmap, QWindow
 from PySide6.QtQml import QQmlEngine
 from PySide6.QtQuick import QQuickView
@@ -176,6 +176,14 @@ class QmlWindow(QQuickView):
         root.setProperty("maximized", False)
         # 最大化状态由 visibilityChanged 驱动 QML（不依赖 backend 自己发信号）
         self.visibilityChanged.connect(self._on_visibility)
+
+        # 审批未读角标：与 Widgets 旧界面一致，定时从 facade 刷新待审批数。
+        # QML 侧 Main.qml 只把 bridge.pendingCount 绑定到侧边栏角标，不主动查库；
+        # 后台扫描产生新审批后靠这个定时器让角标及时出现。
+        backend.refreshPendingCount()
+        self._badge_timer = QTimer(self)
+        self._badge_timer.timeout.connect(backend.refreshPendingCount)
+        self._badge_timer.start(5000)
 
     @staticmethod
     def _qml_url(name: str):
