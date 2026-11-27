@@ -196,25 +196,52 @@ def dedupe_agent_todos() -> int:
     conn = _conn()
     try:
         rows = conn.execute(
-            "SELECT id, account, title, due_at, created_at FROM todos "
+            "SELECT id, account, title, due_at, created_at, event_day FROM todos "
             "WHERE removed=0 AND id LIKE 'agent:%' "
             "ORDER BY created_at desc, id"
         ).fetchall()
         from localdigest.llm.pipeline import _same_event
 
+        def _signup_pair(a: dict, b: dict) -> bool:
+            """两阶段重复：报名提醒「X」与名单命中派生「参加：X」同活动日。"""
+            if not a.get("event_day") or a["event_day"] != b.get("event_day"):
+                return False
+            if a.get("account") != b.get("account"):
+                return False
+            ta, tb = a["title"], b["title"]
+            if ta.startswith("参加："):
+                return tb in ta or ta[3:] in tb
+            if tb.startswith("参加："):
+                return ta in tb or tb[3:] in ta
+            return False
+
         kept: list[dict] = []
         dup_ids: list[str] = []
         for r in rows:
             item = {"account": r["account"] or "", "title": r["title"] or "",
-                    "due_at": r["due_at"] or "", "id": r["id"]}
+                    "due_at": r["due_at"] or "", "id": r["id"],
+                    "event_day": r["event_day"] or ""}
             same = next((k for k in kept
                          if k["account"] == item["account"]
-                         and k["due_at"] == item["due_at"]
-                         and _same_event(k, item)), None)
-            if same is not None:
-                dup_ids.append(r["id"])
-            else:
+                         and (
+                             (k["due_at"] == item["due_at"]
+                              and _same_event(k, item))
+                             or _signup_pair(k, item)
+                         )), None)
+            if same is None:
                 kept.append(item)
+                continue
+            # 两阶段重复：优先保留「参加：活动」派生待办，移除报名提醒。
+            # rows 按 created_at desc，报名提醒通常更新 → 默认会误删派生待办，
+            # 这里显式纠正：当前是派生、kept 是报名提醒时互换。
+            if (_signup_pair(same, item)
+                    and item["title"].startswith("参加：")
+                    and not same["title"].startswith("参加：")):
+                dup_ids.append(same["id"])
+                kept.remove(same)
+                kept.append(item)
+            else:
+                dup_ids.append(r["id"])
         for tid in dup_ids:
             conn.execute(
                 "UPDATE todos SET removed=1, removed_at=datetime('now') WHERE id=?",

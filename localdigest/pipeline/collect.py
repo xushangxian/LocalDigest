@@ -567,6 +567,27 @@ def collect_once(source: MessageSource, ledger: Ledger, judge: Judge,
                       f"判定结论 {len(notices or [])} 条：{_verdict[:200]}")
                 outcomes = apply_notices(conn, msg, notices, gname, auto_approve,
                                          extra_analysis=name_extra or None)
+                # 反向去重：报名通知晚于名单命中处理时，同会话已有「参加：活动」
+                # 派生记录 → 本条报名提醒不再保留，避免两条重复待办并存。
+                if any((n or {}).get("is_signup") for n in (notices or [])):
+                    try:
+                        from localdigest.media.signup import (
+                            has_selected_event, archive_superseded_signup)
+                        if has_selected_event(conn, msg.peer):
+                            for _n in (notices or []):
+                                if not (_n or {}).get("is_signup"):
+                                    continue
+                                _archived = archive_superseded_signup(
+                                    conn, peer=msg.peer, group_name=gname,
+                                    account=account or get_account(),
+                                    event_day=str(_n.get("event_day") or ""),
+                                    source_title=str(_n.get("title") or ""))
+                                if _archived:
+                                    log(f"[报名提醒归并 msg#{msg.msg_id}] "
+                                        f"名单已命中，归档同名报名提醒 {_archived} 条")
+                    except Exception as _e:  # noqa: BLE001 —— 旁路归档绝不阻断判定
+                        error(f"[报名提醒归并失败 msg#{msg.msg_id}] "
+                              f"{type(_e).__name__}: {_e}")
                 # 名单命中我 → 派生一条「活动日待办」审批（due_at=报名时的活动举办日）。
                 # 放在 apply_notices 之后，确保同群报名记录已入库可供关联。
                 if name_extra.get("name_list_result") == "selected":

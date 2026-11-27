@@ -170,6 +170,83 @@ def _event_approval_key(base_key: str) -> str:
     return "evt:" + hashlib.sha256(("event|" + base_key).encode("utf-8")).hexdigest()
 
 
+def has_selected_event(conn, peer: str) -> bool:
+    """同会话是否已有「名单命中派生的活动待办」（审批中或已批准）。
+
+    用于在报名提醒待办写库时判断：名单已命中 → 报名阶段结束，
+    不该再留一条「今天去报名」提醒，避免与「参加：活动」重复。
+    """
+    try:
+        return bool(conn.execute(
+            "SELECT 1 FROM analysis_log WHERE peer=? "
+            "AND name_list_result='selected' AND message_key LIKE 'evt:%' "
+            "AND result IN ('pending_approval','approved') LIMIT 1", (peer,)).fetchone())
+    except Exception:  # noqa: BLE001 —— 旁路诊断，绝不阻断主链
+        return False
+
+
+def archive_superseded_signup(conn, *, peer: str, group_name: str,
+                              account: str, event_day: str,
+                              source_title: str) -> int:
+    """名单命中后，归档同活动的「报名提醒」待办/审批，避免两条重复。
+
+    名单已命中说明报名阶段结束，报名提醒（due=发布日 23:59:59、event_day=活动日）
+    已完成使命。只归档 **同会话 + 同活动日 + 标题互相包含** 的记录，
+    绝不误伤同群其他活动的待办，也不碰「参加：」派生记录本身。
+
+    幂等：重复调用只会更新一次（removed/done 已置位则跳过）。返回本次归档条数。
+    """
+    if not event_day:
+        return 0
+    n = 0
+    try:
+        def _same_activity(title: str) -> bool:
+            t = (title or "").strip()
+            s = (source_title or "").strip()
+            return bool(t and s and not t.startswith("参加：") and (t in s or s in t))
+
+        # 正式待办：隐藏（removed），UI 列表不再显示
+        rows = conn.execute(
+            "SELECT id, title FROM todos WHERE removed=0 AND event_day=?",
+            (event_day,)).fetchall()
+        for r in rows:
+            if not _same_activity(r["title"]):
+                continue
+            # 必须同会话（群名）才动手，避免跨群误伤——同账号下多个群
+            # 常有同名活动，仅靠 account 匹配会误删别的群的真实待办。
+            extra = conn.execute(
+                "SELECT 1 FROM todos WHERE id=? AND source_group=?",
+                (r["id"], group_name or "\0")).fetchone()
+            if not extra:
+                continue
+            conn.execute(
+                "UPDATE todos SET removed=1, removed_at=datetime('now') WHERE id=?",
+                (r["id"],))
+            n += 1
+        # 审批队列：同活动报名项标记 rejected（派生项 evt: 保留）
+        pend = conn.execute(
+            "SELECT message_key, title FROM analysis_log "
+            "WHERE result='pending_approval' AND event_day=? "
+            "AND message_key NOT LIKE 'evt:%'", (event_day,)).fetchall()
+        for r in pend:
+            if not _same_activity(r["title"]):
+                continue
+            match = conn.execute(
+                "SELECT 1 FROM analysis_log WHERE message_key=? AND group_name=?",
+                (r["message_key"], group_name or "\0")).fetchone()
+            if not match:
+                continue
+            conn.execute(
+                "UPDATE analysis_log SET result='rejected' WHERE message_key=?",
+                (r["message_key"],))
+            n += 1
+        if n:
+            conn.commit()
+    except Exception:  # noqa: BLE001 —— 旁路归档失败不影响主判定
+        pass
+    return n
+
+
 def derive_event_todo(conn, msg, name_result: dict, account: str = "") -> str:
     """名单命中我（selected）时，派生一条「活动日待办」审批记录。
 
@@ -246,6 +323,11 @@ def derive_event_todo(conn, msg, name_result: dict, account: str = "") -> str:
              getattr(msg, "text", "") or "", rh, 1, title, note, "activity", "mid", due_at,
              "pending_approval", None, now, "selected", matches_json, summary, 0, event_day))
         conn.commit()
+        # 名单命中=报名阶段结束：归档同活动的报名提醒，避免「招募」与
+        # 「参加：招募」两条重复待办并存（派生已幂等，归档同样幂等）。
+        archive_superseded_signup(
+            conn, peer=peer, group_name=group_name, account=acct,
+            event_day=event_day, source_title=src_title)
         return key
     except Exception:  # noqa: BLE001 —— 派生失败不影响主判定
         return ""
