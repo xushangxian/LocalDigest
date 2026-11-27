@@ -4,23 +4,18 @@ import QtQuick
 // LocalDigest 设计基础（唯一权威源）
 //
 // 设计语言：Linear 的信息层级 + Notion 的内容组织 + macOS 的克制装饰；
-// 色彩换用「小安鱼篓 AnBasket」品牌手册的暖竹青 + 珊瑚橘体系，
-// 避开冷硬科技蓝，呼应「本地、温柔、把要紧事收进篓里」的产品气质。
+// 色彩取自「小安鱼篓 AnBasket」品牌手册，四套主题（bamboo / pink / ink / blue）
+// 均为「主色 brand 只做图形 + 加深 accent 承载文字与按钮」的分层结构。
+// 之所以拆分：手册主色压白字普遍只有 2.5~3.3:1，直接当按钮底色不可读；
+// 故每套主题另配一个加深的 accent，对白底 ≥ 4.5:1（WCAG AA）。
+//
+// 主题切换：Theme.themeName 由设置页写入，palette(dark, theme) 按名字取色板；
+// 新增主题只需在这里加两套色板 + themes 映射 + logo 文件名。
+//
 // 规则：
 // - 页面/组件不写颜色、字号、间距、圆角字面量；读 Theme（当前值）或
 //   DesignTokens（尺度常量）。
 // - 颜色按语义命名，不按色相命名；一个语义只保留一个值。
-// - 品牌色与可交互强调色分层：
-//     brand      = #4C9A8A（暖竹青），仅用于大面积品牌展示/图形/进度；
-//                  压白字仅 3.34:1，不承载白字正文。
-//     brandHover = #3E8578（竹青深，篓口内壁色）
-//     accent     = #2F6F63（加深的竹青），用于文字、图标、主按钮；
-//                  对白底 5.87:1、对暖米白底 5.22:1，满足 WCAG AA。
-//   珊瑚橘 #F08A5D 只作图形焦点（小鱼/到期提醒），压白字 2.47:1，
-//   不可当正文色；需要可读的暖色文字用 #A8471F 一类加深值。
-// - 色板按 WCAG 2.1 选值：
-//     正文（12px）对背景 ≥ 4.5:1；辅助文字（11px）同样 ≥ 4.5:1；
-//     仅装饰线条/图标允许 ≥ 3:1。可用 tools/qml_shell/contrast.py 复核。
 // - subtle 只用于 placeholder、禁用态、装饰性文字，不用于需要阅读的正文；
 //   需要可读的辅助文字用 faint。
 QtObject {
@@ -105,10 +100,129 @@ QtObject {
         scrim: "#99000000"
     })
 
+    // ------------------------------------------------ 主题 2：粉色（桃夭粉）
+    readonly property var pinkLightPalette: ({
+        panelBg: "#FFFFFF", surface: "#FFFFFF",
+        surfaceSunken: "#FCF3F1", surfaceHover: "#FFF9F8",
+        textMain: "#6E3247", muted: "#8A5F6C", faint: "#9B7280", subtle: "#C9A9B3",
+        brand: "#E98BA4", brandHover: "#D4708C", brandSoft: "#FBE6EB",
+        // accent #A34C66 对白 5.55:1，白字压它同样 5.55:1
+        accent: "#A34C66", accentHover: "#8E4057", accentPressed: "#763349", accentSoft: "#FBE6EB",
+        buttonPrimary: "#A34C66", buttonPrimaryHover: "#8E4057",
+        danger: "#B3261E", dangerBg: "#FEF2F2",
+        success: "#166534", successBg: "#F0FDF4", successBright: "#15803D",
+        warning: "#92400E", warningBg: "#FFFBEB", warningBright: "#B45309",
+        info: "#A34C66", infoBg: "#FCEEF2",
+        border: "#F1DCDA", borderStrong: "#E3C2C0",
+        focusRing: "#A34C66", shadow: "#6E3247", scrim: "#6E324766"
+    })
+
+    readonly property var pinkDarkPalette: ({
+        panelBg: "#2A1420", surface: "#3A1C2B",
+        surfaceSunken: "#1F0F18", surfaceHover: "#452336",
+        textMain: "#FBEDEB", muted: "#E5B4BF", faint: "#C995A5", subtle: "#8F6675",
+        brand: "#E98BA4", brandHover: "#F6C9D3", brandSoft: "#4A2534",
+        accent: "#F0B7C6", accentHover: "#F8D3DC", accentPressed: "#E98BA4", accentSoft: "#4A2534",
+        buttonPrimary: "#F0B7C6", buttonPrimaryHover: "#F8D3DC",
+        danger: "#FCA5A5", dangerBg: "#3F1D1D",
+        success: "#86EFAC", successBg: "#163A26", successBright: "#4ADE80",
+        warning: "#FCD34D", warningBg: "#3D2E12", warningBright: "#FBBF24",
+        info: "#F0B7C6", infoBg: "#3A1C2B",
+        border: "#5A3040", borderStrong: "#704256",
+        focusRing: "#F0B7C6", shadow: "#000000", scrim: "#99000000"
+    })
+
+    // ------------------------------------------------ 主题 3：黑白（焦墨）
+    readonly property var inkLightPalette: ({
+        panelBg: "#FFFFFF", surface: "#FFFFFF",
+        surfaceSunken: "#F7F4EF", surfaceHover: "#FBFAF7",
+        textMain: "#1C1A17", muted: "#5F5A54", faint: "#6B655F", subtle: "#A8A29B",
+        brand: "#3D3A35", brandHover: "#1C1A17", brandSoft: "#EDEAE4",
+        // accent = 焦墨本身，对白 17.36:1 —— 黑白主题无需额外加深
+        accent: "#1C1A17", accentHover: "#3D3A35", accentPressed: "#0D0C0A", accentSoft: "#EDEAE4",
+        buttonPrimary: "#1C1A17", buttonPrimaryHover: "#3D3A35",
+        danger: "#B3261E", dangerBg: "#FEF2F2",
+        success: "#166534", successBg: "#F0FDF4", successBright: "#15803D",
+        warning: "#92400E", warningBg: "#FFFBEB", warningBright: "#B45309",
+        info: "#1C1A17", infoBg: "#F0EDE8",
+        border: "#E4DFD8", borderStrong: "#CDC7BF",
+        focusRing: "#1C1A17", shadow: "#1C1A17", scrim: "#1C1A1766"
+    })
+
+    readonly property var inkDarkPalette: ({
+        panelBg: "#14120F", surface: "#24211D",
+        surfaceSunken: "#0D0C0A", surfaceHover: "#2E2A25",
+        textMain: "#F7F4EF", muted: "#C9C4BD", faint: "#A8A29B", subtle: "#7A746D",
+        brand: "#C9C4BD", brandHover: "#E4DFD8", brandSoft: "#33302B",
+        accent: "#E4DFD8", accentHover: "#F7F4EF", accentPressed: "#C9C4BD", accentSoft: "#33302B",
+        buttonPrimary: "#E4DFD8", buttonPrimaryHover: "#F7F4EF",
+        danger: "#FCA5A5", dangerBg: "#3F1D1D",
+        success: "#86EFAC", successBg: "#163A26", successBright: "#4ADE80",
+        warning: "#FCD34D", warningBg: "#3D2E12", warningBright: "#FBBF24",
+        info: "#E4DFD8", infoBg: "#24211D",
+        border: "#3D3A35", borderStrong: "#5F5A54",
+        focusRing: "#E4DFD8", shadow: "#000000", scrim: "#99000000"
+    })
+
+    // ------------------------------------------------ 主题 4：蓝色（晴湖蓝）
+    readonly property var blueLightPalette: ({
+        panelBg: "#FFFFFF", surface: "#FFFFFF",
+        surfaceSunken: "#F2F6FB", surfaceHover: "#FBFDFF",
+        textMain: "#1F3B5E", muted: "#54708E", faint: "#5F7C9B", subtle: "#9BB2C9",
+        brand: "#6E9FD6", brandHover: "#4A73A8", brandSoft: "#E4EFFA",
+        // accent #3A5D88 对白 6.77:1（手册 #4A73A8 只有 4.87，且对瓷白底 4.49 略低）
+        accent: "#3A5D88", accentHover: "#2F4E73", accentPressed: "#243C59", accentSoft: "#E4EFFA",
+        buttonPrimary: "#3A5D88", buttonPrimaryHover: "#2F4E73",
+        danger: "#B3261E", dangerBg: "#FEF2F2",
+        success: "#166534", successBg: "#F0FDF4", successBright: "#15803D",
+        warning: "#92400E", warningBg: "#FFFBEB", warningBright: "#B45309",
+        info: "#3A5D88", infoBg: "#EDF4FC",
+        border: "#DCE7F3", borderStrong: "#C2D4E7",
+        focusRing: "#3A5D88", shadow: "#1F3B5E", scrim: "#1F3B5E66"
+    })
+
+    readonly property var blueDarkPalette: ({
+        panelBg: "#101F31", surface: "#1C3450",
+        surfaceSunken: "#0A1524", surfaceHover: "#25405F",
+        textMain: "#EAF2FA", muted: "#B8CFE6", faint: "#95B3D1", subtle: "#6C8DAB",
+        brand: "#8FB2D6", brandHover: "#BFD8EE", brandSoft: "#1C3450",
+        accent: "#A8C8E8", accentHover: "#CFE1F3", accentPressed: "#8FB2D6", accentSoft: "#1C3450",
+        buttonPrimary: "#A8C8E8", buttonPrimaryHover: "#CFE1F3",
+        danger: "#FCA5A5", dangerBg: "#3F1D1D",
+        success: "#86EFAC", successBg: "#163A26", successBright: "#4ADE80",
+        warning: "#FCD34D", warningBg: "#3D2E12", warningBright: "#FBBF24",
+        info: "#A8C8E8", infoBg: "#1C3450",
+        border: "#33506F", borderStrong: "#4A6B8C",
+        focusRing: "#A8C8E8", shadow: "#000000", scrim: "#99000000"
+    })
+
+    // 四套主题的展示名 + 品牌主色（设置页色块用）
+    readonly property var themes: [
+        { key: "bamboo", label: "暖竹青", color: "#4C9A8A" },
+        { key: "pink",   label: "桃夭粉", color: "#E98BA4" },
+        { key: "ink",    label: "黑白墨", color: "#3D3A35" },
+        { key: "blue",   label: "晴湖蓝", color: "#6E9FD6" }
+    ]
+
     readonly property bool defaultDark: false
 
-    function palette(dark) {
-        return dark ? tokens.darkPalette : tokens.lightPalette
+    function palette(dark, theme) {
+        switch (theme || "bamboo") {
+        case "pink":  return dark ? tokens.pinkDarkPalette  : tokens.pinkLightPalette
+        case "ink":   return dark ? tokens.inkDarkPalette   : tokens.inkLightPalette
+        case "blue":  return dark ? tokens.blueDarkPalette  : tokens.blueLightPalette
+        default:      return dark ? tokens.darkPalette      : tokens.lightPalette
+        }
+    }
+
+    // 主题对应的侧边栏 logo 文件（相对 qml 目录）
+    function logoFor(theme) {
+        switch (theme || "bamboo") {
+        case "pink": return "logo_pink.png"
+        case "ink":  return "logo_ink.png"
+        case "blue": return "logo_blue.png"
+        default:     return "logo.png"
+        }
     }
 
     // ------------------------------------------------------------ 字号阶梯

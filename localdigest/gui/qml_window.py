@@ -54,9 +54,10 @@ HTTOPLEFT, HTTOPRIGHT, HTBOTTOMLEFT, HTBOTTOMRIGHT = 13, 14, 16, 17
 RESIZE_BORDER = 8
 
 
-def _make_icon() -> QIcon:
-    """应用图标（窗口 / 任务栏）。从打包内的 app.ico 加载，失败回退绘制。"""
-    ico = QML_DIR / "app.ico"
+def _make_icon(file_name: str | None = None) -> QIcon:
+    """应用图标（窗口 / 任务栏）。file_name 为 qml 目录下的 ico 文件名；
+    不传则取默认暖竹青。资源缺失时回退绘制。"""
+    ico = QML_DIR / (file_name or "app.ico")
     if ico.is_file():
         icon = QIcon(str(ico))
         if not icon.isNull():
@@ -154,7 +155,12 @@ class QmlWindow(QQuickView):
         from PySide6.QtCore import QSize
 
         self.setMinimumSize(QSize(720, 480))
-        self.setIcon(_make_icon())
+        self._backend = backend
+        # 启动图标按设置里的主题取（loadSettings 在设置页打开时才跑，
+        # 这里直接读 backend 初始 theme；Backend 构造时已从 facade 回填）。
+        self.setIcon(_make_icon(backend.windowIconFile))
+        # 主题切换时同步任务栏图标（QML 侧 logo 走 Theme.logoSource 绑定）
+        backend.appearanceChanged.connect(self._on_appearance_changed)
 
         engine: QQmlEngine = self.engine()
         engine.addImportPath(str(QML_DIR.parent))
@@ -199,6 +205,13 @@ class QmlWindow(QQuickView):
         if handled is not None:
             return handled
         return super().nativeEvent(event_type, message)
+
+    def _on_appearance_changed(self) -> None:
+        """主题/外观切换：任务栏图标跟着换（QML 侧 logo 由 Theme 绑定处理）。"""
+        try:
+            self.setIcon(_make_icon(self._backend.windowIconFile))
+        except Exception:  # noqa: BLE001 —— 图标切换失败不影响主题本身
+            pass
 
     # ---------------------------------------------------------- 最大化
     def _on_visibility(self) -> None:

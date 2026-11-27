@@ -62,16 +62,18 @@ Item {
     property string pendingDecryptPlatform: ""
     property string decryptPlatformText: ""
 
-    // 设置页二级导航：0=账号与存储 1=监听范围 2=AI配置 3=扫描提醒 4=推送渠道 5=日历订阅
+    // 设置页二级导航：0=账号与存储 1=监听范围 2=AI配置 3=扫描提醒 4=推送渠道 5=日历订阅 6=外观主题
     property int settingsSection: 0
     property string peerSource: ""   // "" 全部 / "qq" / "wechat"
+    property var themeOptions: []
     readonly property var settingsSections: [
         { title: "账号与存储", hint: "账号、解密与聊天记录位置" },
         { title: "监听范围", hint: "选择要监听的会话" },
         { title: "AI 本地配置", hint: "模型、端点与提示词" },
         { title: "扫描与提醒", hint: "扫描间隔与托盘提醒" },
         { title: "推送渠道", hint: "把提醒转发到手机" },
-        { title: "日历订阅", hint: "在手机日历看截止日期" }
+        { title: "日历订阅", hint: "在手机日历看截止日期" },
+        { title: "外观主题", hint: "界面配色与品牌 logo" }
     ]
 
     // 导航序号 → StackLayout 物理页序号（物理顺序：账号/监听/AI/推送/扫描提醒/日历）
@@ -130,6 +132,8 @@ Item {
         accent = a.accent || "#2F6F63"
         fontSizeValue = a.font_size || 12
         opacityValue = a.opacity || 0.97
+        // 主题选项从 bridge 读，避免 QML 侧重复一份配色常量
+        themeOptions = bridge.themeList()
         hasStart = (s.monitor_start || "") !== ""
         startTimeText = hasStart ? s.monitor_start : ""
         pathStatus = root.pathLines(p)
@@ -1300,6 +1304,91 @@ Item {
             }
                 }  // calendarForm
             }      // pageCalendar
+
+            // ============ 页 6：外观主题 ============
+            Flickable {
+                id: pageAppearance
+                contentWidth: width
+                contentHeight: appearanceForm.implicitHeight + Theme.spacingSm
+                clip: true
+                boundsBehavior: Flickable.StopAtBounds
+                ColumnLayout {
+                    id: appearanceForm
+                    width: pageAppearance.width
+                    spacing: Theme.spacingMd
+
+                    SettingsGroup {
+                        title: "主题颜色"
+                        hint: "选择一套品牌配色，界面与 logo 会立即一起切换；设置会自动保存。"
+                        ColumnLayout {
+                            Layout.fillWidth: true
+                            spacing: Theme.spacingSm
+
+                            Repeater {
+                                model: root.themeOptions
+                                delegate: Rectangle {
+                                    required property var modelData
+                                    Layout.fillWidth: true
+                                    Layout.preferredHeight: 52
+                                    radius: Theme.radiusControl
+                                    color: modelData.key === root.bridge.themeName
+                                           ? Theme.accentSoft : Theme.surface
+                                    border.width: modelData.key === root.bridge.themeName ? 2 : 1
+                                    border.color: modelData.key === root.bridge.themeName
+                                                  ? Theme.accent : Theme.border
+
+                                    RowLayout {
+                                        anchors.fill: parent
+                                        anchors.leftMargin: Theme.spacingMd
+                                        anchors.rightMargin: Theme.spacingMd
+                                        spacing: Theme.spacingMd
+
+                                        // 主题色圆点
+                                        Rectangle {
+                                            Layout.preferredWidth: 22
+                                            Layout.preferredHeight: 22
+                                            radius: 11
+                                            color: modelData.color
+                                            border.width: 1
+                                            border.color: Theme.borderStrong
+                                        }
+                                        ColumnLayout {
+                                            Layout.fillWidth: true
+                                            spacing: 0
+                                            Text {
+                                                Layout.fillWidth: true
+                                                text: modelData.label
+                                                color: Theme.textMain
+                                                font.family: Theme.fontFamily
+                                                font.pixelSize: Theme.fontSizeBody
+                                                font.weight: Theme.fontWeightMedium
+                                            }
+                                            Text {
+                                                Layout.fillWidth: true
+                                                text: modelData.key
+                                                color: Theme.faint
+                                                font.family: Theme.fontFamilyMono
+                                                font.pixelSize: Theme.fontSizeCaption
+                                            }
+                                        }
+                                        Text {
+                                            visible: modelData.key === root.bridge.themeName
+                                            text: "✓ 使用中"
+                                            color: Theme.accent
+                                            font.family: Theme.fontFamily
+                                            font.pixelSize: Theme.fontSizeSmall
+                                            font.weight: Theme.fontWeightSemibold
+                                        }
+                                    }
+                                    TapHandler {
+                                        onTapped: if (root.bridge) root.bridge.applyTheme(modelData.key)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }  // appearanceForm
+            }      // pageAppearance
         }          // StackLayout sections
     }              // Row
 

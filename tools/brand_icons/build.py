@@ -1,13 +1,15 @@
-"""从「小安鱼篓」品牌视觉手册的 SVG 生成 GUI 图标（可重复执行）。
+"""从「小安鱼篓 AnBasket」品牌视觉手册的四套配色生成 GUI 图标（可重复执行）。
 
 用法（项目根目录）：
     .venv/Scripts/python.exe tools/brand_icons/build.py
 
-产出：
-    localdigest/gui/qml/logo.png   侧边栏品牌标记（彩色完整版）
-    localdigest/gui/qml/app.ico    窗口/任务栏（≥48 彩色版，<48 单线版）
-    localdigest/gui/qml/tray.png   系统托盘（深色单线版，深浅任务栏都清晰）
-    tools/brand_icons/preview.png  尺寸阶梯预览（自查用，不打包）
+产出（每套主题三件）：
+    localdigest/gui/qml/logo{_pink,_ink,_blue}.png  侧边栏品牌标记（彩色完整版）
+    localdigest/gui/qml/app{_pink,_ink,_blue}.ico   窗口/任务栏（≥48 彩色，<48 单线）
+    localdigest/gui/qml/tray{_pink,_ink,_blue}.png  系统托盘（深色底反白线稿）
+    tools/brand_icons/preview.png                   四主题对照预览（自查用，不打包）
+
+配色取自四份品牌手册的 :root 变量；bamboo 为默认（文件名无后缀）。
 """
 
 from __future__ import annotations
@@ -28,11 +30,65 @@ QML = ROOT / "localdigest" / "gui" / "qml"
 MARK = HERE / "mark.svg"
 LINE = HERE / "mark-line.svg"
 
-CREAM = "#FFF9EE"
-CREAM_BORDER = "#E7DECD"
-INK = "#2F4F4A"
-CORAL = "#F08A5D"
-CORAL_LIGHT = "#FF9F68"
+# 每套主题：mark.svg / mark-line.svg 里的占位色 → 主题色
+# wave 波纹 / fish 小鱼 / eye 鱼眼 / open 篓口内壁 / body 篓身 /
+# weave 编织纹 / rim 篓口描边 / shadow 托底弧线
+# tile/tile_border 圆角底；dark 托盘深色底；tray_fish 托盘小鱼色
+THEMES: dict[str, dict[str, str]] = {
+    "bamboo": {
+        "suffix": "",           # 默认主题文件名无后缀
+        "wave": "#A8D8D0", "fish": "#F08A5D", "eye": "#2F4F4A",
+        "open": "#3E8578", "body": "#4C9A8A", "weave": "#F6F1E7",
+        "rim": "#2F4F4A", "shadow": "#A8D8D0",
+        "tile": "#FFF9EE", "tile_border": "#E7DECD",
+        "dark": "#2F4F4A", "tray_fish": "#FF9F68",
+        "hi": "",               # 黑白主题专有：鱼背留白高光
+    },
+    "pink": {
+        "suffix": "_pink",
+        "wave": "#F6C9D3", "fish": "#F0A96B", "eye": "#6E3247",
+        "open": "#D4708C", "body": "#E98BA4", "weave": "#FFF2F0",
+        "rim": "#6E3247", "shadow": "#F6C9D3",
+        "tile": "#FFF4F2", "tile_border": "#F1DCDA",
+        "dark": "#6E3247", "tray_fish": "#F0A96B", "hi": "",
+    },
+    "ink": {
+        "suffix": "_ink",
+        "wave": "#C9C4BD", "fish": "#1C1A17", "eye": "#F7F4EF",
+        "open": "#8A8580", "body": "#3D3A35", "weave": "#F7F4EF",
+        "rim": "#1C1A17", "shadow": "#C9C4BD",
+        "tile": "#FFFFFF", "tile_border": "#E4DFD8",
+        "dark": "#1C1A17", "tray_fish": "#F7F4EF",
+        # 黑白版鱼是墨块 + 一弯留白高光，手册 mark.svg 专有的一条 path
+        "hi": '<path d="M-2 -6C2 -10 9 -11 13 -8" fill="none" '
+              'stroke="#F7F4EF" stroke-width="4.5" stroke-linecap="round"/>\n    ',
+    },
+    "blue": {
+        "suffix": "_blue",
+        "wave": "#BFD8EE", "fish": "#F0A96B", "eye": "#1F3B5E",
+        "open": "#4A73A8", "body": "#6E9FD6", "weave": "#EAF3FB",
+        "rim": "#1F3B5E", "shadow": "#BFD8EE",
+        "tile": "#EDF4FC", "tile_border": "#DCE7F3",
+        "dark": "#1F3B5E", "tray_fish": "#F0A96B", "hi": "",
+    },
+}
+
+# mark.svg 默认色（bamboo）→ 替换为各主题色
+_DEFAULT = {
+    "wave": "#A8D8D0", "fish": "#F08A5D", "eye": "#2F4F4A",
+    "open": "#3E8578", "body": "#4C9A8A", "weave": "#F6F1E7",
+    "rim": "#2F4F4A", "shadow": "#A8D8D0",
+}
+
+
+def recolor(svg: str, theme: dict[str, str]) -> str:
+    """把 SVG 里的默认品牌色替换为指定主题色。"""
+    for key, old in _DEFAULT.items():
+        svg = svg.replace(old, theme[key])
+    if theme["hi"] and '<circle cx="14"' in svg:
+        # 黑白主题：鱼眼之前插入留白高光
+        svg = svg.replace('<circle cx="14"', theme["hi"] + '<circle cx="14"', 1)
+    return svg
 
 
 def _qimage_to_pil(img: QImage) -> Image.Image:
@@ -70,8 +126,8 @@ def _rounded_tile(size: int, bg: str, border: str | None) -> Image.Image:
     return tile
 
 
-def make_icon(svg_text: str, size: int, *, bg: str | None = CREAM,
-              border: str | None = CREAM_BORDER, mark_ratio: float = 0.88) -> Image.Image:
+def make_icon(svg_text: str, size: int, *, bg: str | None = "#FFF9EE",
+              border: str | None = "#E7DECD", mark_ratio: float = 0.88) -> Image.Image:
     """圆角底 + 居中的篓/鱼图形。"""
     scale = 4
     big = size * scale
@@ -104,12 +160,56 @@ def _ico_bytes(images: list[tuple[int, Image.Image]]) -> bytes:
     return out.getvalue()
 
 
-def _tray_svg() -> str:
-    """深色托盘：线稿反白，鱼保持暖色（深浅任务栏都清晰）。"""
-    svg = LINE.read_text(encoding="utf-8")
-    svg = svg.replace(f'stroke="{INK}"', f'stroke="{CREAM}"')
-    svg = svg.replace(f'fill="{CORAL}"', f'fill="{CORAL_LIGHT}"')
-    return svg
+def build_theme(name: str, theme: dict[str, str], mark: str, line: str) -> None:
+    """生成一套主题的 logo / ico / tray。"""
+    sfx = theme["suffix"]
+    full = recolor(mark, theme)
+    # 单线版只有两种颜色：篓线 #2F4F4A（rim）与小鱼 #F08A5D（fish）。
+    # 不能走通用 recolor——那里的 eye 也是 #2F4F4A，会先把线稿换成鱼眼色；
+    # 对 ink 主题鱼眼是浅色，结果白底白线完全看不见。
+    thin = line.replace(_DEFAULT["rim"], theme["rim"]) \
+               .replace(_DEFAULT["fish"], theme["fish"])
+
+    # 侧边栏 30x30 显示：彩色完整版，留白稍多保证缩小后不糊。
+    make_icon(full, 256, bg=theme["tile"], border=theme["tile_border"],
+              mark_ratio=0.86).save(QML / f"logo{sfx}.png")
+
+    # 窗口图标：≥48 用彩色完整版，<48 用单线版。
+    ico_sizes = [16, 20, 24, 32, 40, 48, 64, 128, 256]
+    images = []
+    for s in ico_sizes:
+        svg = full if s >= 48 else thin
+        images.append((s, make_icon(svg, s, bg=theme["tile"],
+                                    border=theme["tile_border"],
+                                    mark_ratio=0.90 if s >= 48 else 0.94)))
+    (QML / f"app{sfx}.ico").write_bytes(_ico_bytes(images))
+
+    # 托盘：主题深色圆角底 + 反白线稿 + 主题小鱼色，深浅任务栏都清晰。
+    # mark-line 里篓线用 rim 色、鱼用 fish 色、鱼眼用 eye 色：
+    # 线稿换成浅底的 tile 色，鱼换成 tray_fish 色，鱼眼保持深色 eye。
+    tray = thin.replace(theme["rim"], theme["tile"]) \
+               .replace(theme["fish"], theme["tray_fish"])
+    make_icon(tray, 64, bg=theme["dark"], border=None,
+              mark_ratio=0.92).save(QML / f"tray{sfx}.png")
+
+
+def build_preview(mark: str, line: str) -> None:
+    """四主题对照预览（自查用）。"""
+    preview = Image.new("RGBA", (960, 300), (246, 241, 231, 255))
+    d = ImageDraw.Draw(preview)
+    for row, (name, theme) in enumerate(THEMES.items()):
+        full = recolor(mark, theme)
+        thin = recolor(line, theme)
+        x = 16
+        for s, label in [(96, "96"), (64, "64"), (48, "48"), (32, "32"), (16, "16")]:
+            svg = full if s >= 64 else thin
+            im = make_icon(svg, s, bg=theme["tile"], border=theme["tile_border"],
+                           mark_ratio=0.90 if s >= 64 else 0.94)
+            preview.alpha_composite(im, (x, 12 + row * 58 + (48 - s) // 2))
+            d.text((x + 60, 20 + row * 58), f"{name} {label}",
+                   fill=(47, 79, 74, 255))
+            x += 120
+    preview.save(HERE / "preview.png")
 
 
 def main() -> None:
@@ -117,36 +217,12 @@ def main() -> None:
     from PySide6.QtWidgets import QApplication
     app = QApplication.instance() or QApplication([])
 
-    full = MARK.read_text(encoding="utf-8")
+    mark = MARK.read_text(encoding="utf-8")
     line = LINE.read_text(encoding="utf-8")
-    tray = _tray_svg()
-
-    # 侧边栏 30x30 显示：彩色完整版，留白稍多保证缩小后不糊。
-    make_icon(full, 256, mark_ratio=0.86).save(QML / "logo.png")
-
-    # 窗口图标：≥48 用彩色完整版，<48 用单线版（手册「尺寸阶梯」建议）。
-    ico_sizes = [16, 20, 24, 32, 40, 48, 64, 128, 256]
-    images = []
-    for s in ico_sizes:
-        svg = full if s >= 48 else line
-        images.append((s, make_icon(svg, s, mark_ratio=0.90 if s >= 48 else 0.94)))
-    (QML / "app.ico").write_bytes(_ico_bytes(images))
-
-    # 托盘：深墨青圆角底 + 反白线稿 + 珊瑚鱼，透明外围。
-    make_icon(tray, 64, bg=INK, border=None, mark_ratio=0.92).save(QML / "tray.png")
-
-    # 预览阶梯（自查用）
-    preview = Image.new("RGBA", (760, 150), (246, 241, 231, 255))
-    d = ImageDraw.Draw(preview)
-    x = 18
-    for s, label in [(128, "128"), (96, "96"), (64, "64"), (48, "48"), (32, "32"), (16, "16")]:
-        svg = full if s >= 64 else line
-        im = make_icon(svg, s, mark_ratio=0.90 if s >= 64 else 0.94)
-        preview.alpha_composite(im, (x, 18 + (96 - s) // 2))
-        d.text((x + s // 2 - 10, 124), label, fill=(47, 79, 74, 255))
-        x += s + 26
-    preview.save(HERE / "preview.png")
-    print("生成完成：logo.png / app.ico / tray.png / preview.png")
+    for name, theme in THEMES.items():
+        build_theme(name, theme, mark, line)
+    build_preview(mark, line)
+    print("生成完成：四套主题各 logo / app.ico / tray.png + preview.png")
 
 
 if __name__ == "__main__":

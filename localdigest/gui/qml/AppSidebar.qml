@@ -87,7 +87,8 @@ Item {
                 x: sidebar.collapsed ? (parent.width - width) / 2 : Theme.spacingMd
                 Image {
                     anchors.fill: parent
-                    source: "logo.png"
+                    // 随主题切换 logo（bamboo/pink/ink/blue 各一套配色）
+                    source: Theme.logoSource
                     fillMode: Image.PreserveAspectFit
                     mipmap: true
                     smooth: true

@@ -309,6 +309,23 @@ def get_always_on_top() -> bool:
 
 # ---------------------------------------------------------------- 外观
 
+#: 品牌手册四套主题；非法/旧值一律回退暖竹青，避免 QML 拿不到配色。
+THEME_KEYS = ("bamboo", "pink", "ink", "blue")
+DEFAULT_THEME = "bamboo"
+#: 每套主题的招牌色，供设置页色块展示；与 DesignTokens.qml.themes 保持一致。
+THEME_COLORS = {
+    "bamboo": "#4C9A8A",
+    "pink": "#E98BA4",
+    "ink": "#3D3A35",
+    "blue": "#6E9FD6",
+}
+
+
+def normalize_theme(value) -> str:
+    """把任意输入规整为合法主题 key。"""
+    return value if value in THEME_KEYS else DEFAULT_THEME
+
+
 def get_appearance() -> dict:
     env = load_settings().get("appearance") or {}
     try:
@@ -324,6 +341,7 @@ def get_appearance() -> dict:
         "opacity": max(0.1, min(1.0, opacity)),
         "accent": env.get("accent", "#2F6F63"),
         "font_size": max(12, min(20, font_size)),
+        "theme": normalize_theme(env.get("theme")),
     }
 
 

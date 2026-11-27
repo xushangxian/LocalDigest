@@ -1,0 +1,148 @@
+"""四套品牌主题：持久化、色板对比度、图标文件完整性。"""
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+
+from localdigest import settings
+from localdigest.gui.qml_bridge import _THEMES, Backend
+
+ROOT = Path(__file__).resolve().parents[1]
+QML = ROOT / "localdigest" / "gui" / "qml"
+
+ALL_THEMES = ("bamboo", "pink", "ink", "blue")
+
+
+# ------------------------------------------------------------------ 对比度
+def _luminance(hex_color: str) -> float:
+    h = hex_color.lstrip("#")
+    channels = [int(h[i:i + 2], 16) / 255 for i in (0, 2, 4)]
+    lin = [c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4
+           for c in channels]
+    return 0.2126 * lin[0] + 0.7152 * lin[1] + 0.0722 * lin[2]
+
+
+def _contrast(a: str, b: str) -> float:
+    l1, l2 = sorted((_luminance(a), _luminance(b)), reverse=True)
+    return (l1 + 0.05) / (l2 + 0.05)
+
+
+# 与设计令牌里 accent 的取值对应；accent 承载白字按钮，必须 ≥ 4.5:1
+THEME_ACCENTS = {
+    "bamboo": "#2F6F63",
+    "pink": "#A34C66",
+    "ink": "#1C1A17",
+    "blue": "#3A5D88",
+}
+THEME_TEXT = {
+    "bamboo": "#2F4F4A",
+    "pink": "#6E3247",
+    "ink": "#1C1A17",
+    "blue": "#1F3B5E",
+}
+
+
+@pytest.mark.parametrize("theme", ALL_THEMES)
+def test_theme_accent_and_text_meet_aa(theme: str) -> None:
+    """每套主题的强调色/正文色对白底至少 4.5:1（WCAG AA）。"""
+    assert _contrast(THEME_ACCENTS[theme], "#FFFFFF") >= 4.5
+    assert _contrast(THEME_TEXT[theme], "#FFFFFF") >= 4.5
+    # bridge 里的 accent 必须与设计令牌一致，否则界面与色点不配套
+    assert _THEMES[theme]["accent"].upper() == THEME_ACCENTS[theme]
+
+
+# ------------------------------------------------------------------ 持久化
+def test_normalize_theme_falls_back() -> None:
+    assert settings.normalize_theme("pink") == "pink"
+    assert settings.normalize_theme("") == "bamboo"
+    assert settings.normalize_theme("unknown") == "bamboo"
+    assert settings.normalize_theme(None) == "bamboo"
+
+
+def test_get_appearance_includes_theme(monkeypatch) -> None:
+    monkeypatch.setattr(settings, "load_settings",
+                        lambda: {"appearance": {"theme": "ink"}})
+    app = settings.get_appearance()
+    assert app["theme"] == "ink"
+
+
+def test_get_appearance_rejects_bad_theme(monkeypatch) -> None:
+    monkeypatch.setattr(settings, "load_settings",
+                        lambda: {"appearance": {"theme": "evil"}})
+    assert settings.get_appearance()["theme"] == "bamboo"
+
+
+# ------------------------------------------------------------------ 图标文件
+@pytest.mark.parametrize("theme", ALL_THEMES)
+def test_theme_icon_files_exist(theme: str) -> None:
+    suffix = _THEMES[theme]["logo"].removeprefix("logo").removesuffix(".png")
+    assert (QML / f"logo{suffix}.png").is_file()
+    assert (QML / f"app{suffix}.ico").is_file()
+    assert (QML / f"tray{suffix}.png").is_file()
+
+
+def test_icon_files_are_valid_images() -> None:
+    from PIL import Image
+    for theme in ALL_THEMES:
+        for name in ("logo", "tray"):
+            file_name = _THEMES[theme][name if name == "logo" else "tray"]
+            with Image.open(QML / file_name) as im:
+                im.verify()
+        with Image.open(QML / _THEMES[theme]["ico"]) as im:
+            assert len(im.ico.sizes()) >= 9
+
+
+# ------------------------------------------------------------------ bridge 切换
+class _FakeFacade:
+    """最小 facade：只需 appearance/update_settings/settingsSaved。"""
+
+    def __init__(self, theme: str = "bamboo") -> None:
+        self.state = {"appearance": {"theme": theme}}
+
+    def appearance(self) -> dict:
+        return dict(self.state["appearance"])
+
+    def update_settings(self, patch: dict) -> None:
+        for key, value in patch.items():
+            if isinstance(value, dict) and isinstance(self.state.get(key), dict):
+                self.state[key].update(value)
+            else:
+                self.state[key] = value
+
+
+def _bridge(theme: str = "bamboo") -> Backend:
+    # Backend.__init__ 只建空 Model + 属性，不查库，FakeFacade 足够
+    return Backend(_FakeFacade(theme))  # type: ignore[arg-type]
+
+
+def test_backend_applies_and_persists_theme() -> None:
+    b = _bridge()
+    assert b.themeName == "bamboo"
+    assert b.logoSource == "logo.png"
+    assert b.applyTheme("pink") is True
+    assert b.themeName == "pink"
+    assert b.logoSource == "logo_pink.png"
+    assert b.windowIconFile == "app_pink.ico"
+    assert b.trayIconFile == "tray_pink.png"
+    assert b.accentColor == "#A34C66"
+    # 落盘到 appearance.theme，下次启动能回填
+    assert b._facade.state["appearance"]["theme"] == "pink"  # type: ignore[attr-defined]
+
+
+def test_backend_rejects_unknown_theme() -> None:
+    b = _bridge()
+    b.applyTheme("evil")
+    assert b.themeName == "bamboo"
+
+
+def test_theme_cycles_back_to_default() -> None:
+    """切一圈再回 bamboo，所有图标文件名回到无后缀版本。"""
+    b = _bridge()
+    for name in ("pink", "ink", "blue", "bamboo"):
+        b.applyTheme(name)
+    assert b.themeName == "bamboo"
+    assert b.logoSource == "logo.png"
+    assert b.windowIconFile == "app.ico"
+    assert b.trayIconFile == "tray.png"
+    assert b.accentColor == "#2F6F63"

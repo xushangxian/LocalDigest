@@ -98,7 +98,10 @@ def main() -> int:
 
         backend = Backend(facade)
         win = QmlWindow(backend)
-        tray = _make_tray(win, facade, app, _tray_icon())
+        tray = _make_tray(win, facade, app, _tray_icon(backend.trayIconFile))
+        # 主题切换时托盘图标一同更换（窗口图标由 QmlWindow 自己监听）
+        backend.appearanceChanged.connect(
+            lambda: tray.setIcon(_tray_icon(backend.trayIconFile)))
         notifier = DesktopNotifier(facade, win)
         notifier.attach_tray(tray)
         app._desktop_notifier = notifier  # 保持引用，避免被 GC
@@ -122,10 +125,10 @@ def _icon_from(name: str):
     return icon if not icon.isNull() else QIcon()
 
 
-def _tray_icon():
+def _tray_icon(file_name: str | None = None):
     """系统托盘图标：用简化版（去掉小尺寸看不清的对勾徽记）。"""
     from PySide6.QtGui import QColor, QIcon, QPainter, QPixmap
-    icon = _icon_from("tray.png")
+    icon = _icon_from(file_name or "tray.png")
     if not icon.isNull():
         return icon
     pm = QPixmap(64, 64)

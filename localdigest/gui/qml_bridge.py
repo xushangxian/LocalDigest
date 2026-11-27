@@ -37,6 +37,23 @@ from localdigest.gui import fmt
 QML_IMPORT_NAME = "LocalDigest"
 QML_IMPORT_MAJOR_VERSION = 1
 
+# 四套品牌主题。与 settings.THEME_KEYS / DesignTokens.qml.themes 保持一致。
+# 注意：本层按架构约定不得 import settings 业务模块，故在此重复一份元信息；
+# 主题 key 从 facade.appearance()["theme"] 读取（那里已做白名单校验）。
+# accent / bg_color 用于 Main.qml 的 applyTheme()——Theme 单例属性被赋值后会
+# 断开 palette 绑定，所以切主题时必须连同这两个值一起重算并重新赋值。
+_THEMES: dict[str, dict[str, str]] = {
+    "bamboo": {"label": "暖竹青", "accent": "#2F6F63", "bg": "#ffffff",
+               "logo": "logo.png", "ico": "app.ico", "tray": "tray.png"},
+    "pink":   {"label": "桃夭粉", "accent": "#A34C66", "bg": "#ffffff",
+               "logo": "logo_pink.png", "ico": "app_pink.ico", "tray": "tray_pink.png"},
+    "ink":    {"label": "黑白墨", "accent": "#1C1A17", "bg": "#ffffff",
+               "logo": "logo_ink.png", "ico": "app_ink.ico", "tray": "tray_ink.png"},
+    "blue":   {"label": "晴湖蓝", "accent": "#3A5D88", "bg": "#ffffff",
+               "logo": "logo_blue.png", "ico": "app_blue.ico", "tray": "tray_blue.png"},
+}
+DEFAULT_THEME = "bamboo"
+
 
 # --------------------------------------------------------------------------- 线程
 
@@ -1254,6 +1271,7 @@ class Backend(QObject):
         self._account_info = ""
         self._bg_color = "#ffffff"
         self._accent = "#2F6F63"
+        self._theme = DEFAULT_THEME
         self._font_size = 12
         self._opacity = 0.97
         self._always_on_top = False
@@ -1913,8 +1931,12 @@ class Backend(QObject):
         }
         self._force_all_llm = bool(self._settings["classifier"].get("force_all_llm", False))
         app = self._settings["appearance"]
-        self._bg_color = app.get("bg_color") or self._bg_color
-        self._accent = app.get("accent") or self._accent
+        self._theme = app.get("theme") if app.get("theme") in _THEMES else DEFAULT_THEME
+        theme_meta = _THEMES[self._theme]
+        # 主题色优先于旧的自定义 accent/bg_color：选择主题后应看到该主题的完整配色，
+        # 否则残留的自定义色会让界面与 logo 不配套。
+        self._accent = theme_meta["accent"]
+        self._bg_color = theme_meta["bg"]
         self._font_size = int(app.get("font_size") or self._font_size)
         self._opacity = float(app.get("opacity") or self._opacity)
         self._account_info = self._build_account_info()
@@ -1954,6 +1976,53 @@ class Backend(QObject):
     def accentColor(self) -> str:  # noqa: N802
         return self._accent
 
+    @Property(str, notify=appearanceChanged)
+    def themeName(self) -> str:  # noqa: N802
+        """当前主题 key（bamboo / pink / ink / blue）。"""
+        return self._theme
+
+    @Property(str, notify=appearanceChanged)
+    def logoSource(self) -> str:  # noqa: N802
+        """当前主题对应的侧边栏 logo 文件名。"""
+        return _THEMES[self._theme]["logo"]
+
+    @Property(str, notify=appearanceChanged)
+    def windowIconFile(self) -> str:  # noqa: N802
+        """当前主题对应的窗口/任务栏图标文件名。"""
+        return _THEMES[self._theme]["ico"]
+
+    @Property(str, notify=appearanceChanged)
+    def trayIconFile(self) -> str:  # noqa: N802
+        """当前主题对应的托盘图标文件名。"""
+        return _THEMES[self._theme]["tray"]
+
+    @Slot(result="QVariantList")
+    def themeList(self) -> list[dict]:  # noqa: N802
+        """设置页主题选择器的选项（key / label / color）。"""
+        return [{"key": k, "label": v["label"], "color": v["accent"]}
+                for k, v in _THEMES.items()]
+
+    @Slot(str, result=bool)
+    def applyTheme(self, theme: str) -> bool:  # noqa: N802
+        """切换品牌主题：即时生效 + 落盘。unknown key 回退暖竹青。"""
+        key = theme if theme in _THEMES else DEFAULT_THEME
+        meta = _THEMES[key]
+        self._theme = key
+        self._accent = meta["accent"]
+        self._bg_color = meta["bg"]
+        # 与外观设置共用同一份持久化结构，theme 与 accent/bg 一起存，
+        # 下次启动 loadSettings 回填时不会出现「主题是粉色、强调色还是竹青」。
+        self._facade.update_settings({"appearance": {
+            "theme": key,
+            "accent": self._accent,
+            "bg_color": self._bg_color,
+            "font_size": self._font_size,
+            "opacity": self._opacity,
+        }})
+        self.appearanceChanged.emit()
+        self.settingsSaved.emit(True, f"已切换到「{meta['label']}」主题")
+        return True
+
     @Property(int, notify=appearanceChanged)
     def fontSize(self) -> int:  # noqa: N802
         return self._font_size
@@ -1975,6 +2044,7 @@ class Backend(QObject):
             "accent": self._accent,
             "font_size": self._font_size,
             "opacity": self._opacity,
+            "theme": self._theme,   # 别让旧的外观保存抹掉主题选择
         }})
         self.appearanceChanged.emit()
         self.settingsSaved.emit(True, "外观已应用")

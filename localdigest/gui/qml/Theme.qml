@@ -14,7 +14,13 @@ QtObject {
     id: theme
 
     property bool isDark: DesignTokens.defaultDark
-    readonly property var palette: DesignTokens.palette(isDark)
+    // 主题名由设置页写入（QML 单例属性只能从 QML 侧赋值），默认暖竹青。
+    // palette 是依赖属性：themeName 一变，所有读 Theme.brand/accent/... 的
+    // 绑定会自动重算，无需逐页刷新。
+    property string themeName: "bamboo"
+    readonly property var palette: DesignTokens.palette(isDark, themeName)
+    // 当前主题的侧边栏 logo 文件名（相对 qml 目录）
+    readonly property string logoSource: DesignTokens.logoFor(themeName)
 
     // ---------------------------------------------------------------- 颜色
     // 品牌色：用于大面积品牌展示、图形、进度；不要在白字按钮上直接用。
