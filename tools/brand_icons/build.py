@@ -1,15 +1,16 @@
-"""从「小安鱼篓 AnBasket」品牌视觉手册的四套配色生成 GUI 图标（可重复执行）。
+"""从「小安鱼篓 AnBasket」品牌视觉手册的 11 套配色生成 GUI 图标（可重复执行）。
 
 用法（项目根目录）：
     .venv/Scripts/python.exe tools/brand_icons/build.py
 
 产出（每套主题三件）：
-    localdigest/gui/qml/logo{_pink,_ink,_blue}.png  侧边栏品牌标记（彩色完整版）
-    localdigest/gui/qml/app{_pink,_ink,_blue}.ico   窗口/任务栏（≥48 彩色，<48 单线）
-    localdigest/gui/qml/tray{_pink,_ink,_blue}.png  系统托盘（深色底反白线稿）
-    tools/brand_icons/preview.png                   四主题对照预览（自查用，不打包）
+    localdigest/gui/qml/logo{_suffix}.png  侧边栏品牌标记（彩色完整版）
+    localdigest/gui/qml/app{_suffix}.ico   窗口/任务栏（≥48 彩色，<48 单线）
+    localdigest/gui/qml/tray{_suffix}.png  系统托盘（深色底反白线稿）
+    tools/brand_icons/preview.png          11 主题对照预览（自查用，不打包）
 
-配色取自四份品牌手册的 :root 变量；bamboo 为默认（文件名无后缀）。
+配色取自品牌手册（综合.html，主题色库 v1.1）各 [data-theme] 变量块；
+bamboo 为默认（文件名无后缀），其余主题用后缀区分。
 """
 
 from __future__ import annotations
@@ -70,6 +71,63 @@ THEMES: dict[str, dict[str, str]] = {
         "rim": "#1F3B5E", "shadow": "#BFD8EE",
         "tile": "#EDF4FC", "tile_border": "#DCE7F3",
         "dark": "#1F3B5E", "tray_fish": "#F0A96B", "hi": "",
+    },
+    # ---------------------------------- 综合.html 主题色库 v1.1 的 7 套新增主题
+    "dusk": {
+        "suffix": "_dusk",
+        "wave": "#BFB9E6", "fish": "#EFA75C", "eye": "#332C52",
+        "open": "#544B8B", "body": "#6B62A6", "weave": "#F1EFF7",
+        "rim": "#332C52", "shadow": "#BFB9E6",
+        "tile": "#FAF8FE", "tile_border": "#E2DEEF",
+        "dark": "#2B2547", "tray_fish": "#EFA75C", "hi": "",
+    },
+    "sakura": {
+        "suffix": "_sakura",
+        "wave": "#F2BCC3", "fish": "#3F8C79", "eye": "#4C2B33",
+        "open": "#B85A68", "body": "#D2717F", "weave": "#FBF1F2",
+        "rim": "#4C2B33", "shadow": "#F2BCC3",
+        "tile": "#FFF8F8", "tile_border": "#F0DBDA",
+        "dark": "#432228", "tray_fish": "#3F8C79", "hi": "",
+    },
+    "camel": {
+        "suffix": "_camel",
+        "wave": "#E3C9A4", "fish": "#4B7FA6", "eye": "#4B3A2A",
+        "open": "#8B5E38", "body": "#A9764B", "weave": "#F7EFE1",
+        "rim": "#4B3A2A", "shadow": "#E3C9A4",
+        "tile": "#FDF8EF", "tile_border": "#EADCC3",
+        "dark": "#402F20", "tray_fish": "#4B7FA6", "hi": "",
+    },
+    "tide": {
+        "suffix": "_tide",
+        "wave": "#A6D3DC", "fish": "#FF8C5A", "eye": "#22454E",
+        "open": "#22707F", "body": "#2C8AA0", "weave": "#EAF2F4",
+        "rim": "#22454E", "shadow": "#A6D3DC",
+        "tile": "#F6FAFB", "tile_border": "#D6E5E8",
+        "dark": "#1B3B43", "tray_fish": "#FF8C5A", "hi": "",
+    },
+    "terra": {
+        "suffix": "_terra",
+        "wave": "#EFBB9F", "fish": "#3E8C7E", "eye": "#4B2E22",
+        "open": "#A44C2F", "body": "#C2603F", "weave": "#F8EDE3",
+        "rim": "#4B2E22", "shadow": "#EFBB9F",
+        "tile": "#FDF6EF", "tile_border": "#EFD8C5",
+        "dark": "#3D241A", "tray_fish": "#3E8C7E", "hi": "",
+    },
+    "celadon": {
+        "suffix": "_celadon",
+        "wave": "#A9C2CE", "fish": "#DE9150", "eye": "#2C3E47",
+        "open": "#3B5A69", "body": "#4E7183", "weave": "#EDF1F3",
+        "rim": "#2C3E47", "shadow": "#A9C2CE",
+        "tile": "#F7FAFB", "tile_border": "#DAE3E7",
+        "dark": "#24343C", "tray_fish": "#DE9150", "hi": "",
+    },
+    "midnight": {
+        "suffix": "_midnight",
+        "wave": "#3E6673", "fish": "#FFA26B", "eye": "#0F1A20",
+        "open": "#3E9C8D", "body": "#4FBFAE", "weave": "#152229",
+        "rim": "#0F1A20", "shadow": "#2E4A52",
+        "tile": "#1D2E36", "tile_border": "#2C414A",
+        "dark": "#0F1A20", "tray_fish": "#FFA26B", "hi": "",
     },
 }
 
@@ -194,19 +252,22 @@ def build_theme(name: str, theme: dict[str, str], mark: str, line: str) -> None:
 
 
 def build_preview(mark: str, line: str) -> None:
-    """四主题对照预览（自查用）。"""
-    preview = Image.new("RGBA", (960, 300), (246, 241, 231, 255))
+    """全部主题对照预览（自查用）。"""
+    row_h = 58
+    preview = Image.new("RGBA", (960, 20 + len(THEMES) * row_h), (246, 241, 231, 255))
     d = ImageDraw.Draw(preview)
     for row, (name, theme) in enumerate(THEMES.items()):
         full = recolor(mark, theme)
-        thin = recolor(line, theme)
+        # 单线版与 build_theme 走同一套替换，避免预览与真实图标不一致
+        thin = line.replace(_DEFAULT["rim"], theme["rim"]) \
+                   .replace(_DEFAULT["fish"], theme["fish"])
         x = 16
         for s, label in [(96, "96"), (64, "64"), (48, "48"), (32, "32"), (16, "16")]:
             svg = full if s >= 64 else thin
             im = make_icon(svg, s, bg=theme["tile"], border=theme["tile_border"],
                            mark_ratio=0.90 if s >= 64 else 0.94)
-            preview.alpha_composite(im, (x, 12 + row * 58 + (48 - s) // 2))
-            d.text((x + 60, 20 + row * 58), f"{name} {label}",
+            preview.alpha_composite(im, (x, 12 + row * row_h + (48 - s) // 2))
+            d.text((x + 60, 20 + row * row_h), f"{name} {label}",
                    fill=(47, 79, 74, 255))
             x += 120
     preview.save(HERE / "preview.png")
@@ -222,7 +283,7 @@ def main() -> None:
     for name, theme in THEMES.items():
         build_theme(name, theme, mark, line)
     build_preview(mark, line)
-    print("生成完成：四套主题各 logo / app.ico / tray.png + preview.png")
+    print(f"生成完成：{len(THEMES)} 套主题各 logo / app.ico / tray.png + preview.png")
 
 
 if __name__ == "__main__":

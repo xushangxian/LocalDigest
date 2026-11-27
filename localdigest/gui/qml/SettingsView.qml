@@ -1017,6 +1017,7 @@ Item {
                     spacing: 8
                     PressButton {
                         text: "测试当前 AI 连接"
+                        primary: true
                         onClicked: if (root.bridge) {
                             root.llmTestText = "测试中…"
                             root.bridge.testLlm(root.llmKind, root.ollamaEndpoint,
@@ -1131,6 +1132,7 @@ Item {
                     Layout.fillWidth: true
                     PressButton {
                         text: "打开 AI 调试 / 对话"
+                        primary: true
                         onClicked: if (root.bridge) root.bridge.requestAiDebug()
                     }
                     Item { Layout.fillWidth: true }
@@ -1202,6 +1204,7 @@ Item {
                     spacing: 8
                     PressButton {
                         text: "测试推送"
+                        primary: true
                         onClicked: if (root.bridge) root.llmTestText = root.bridge.testPush()
                     }
                     Item { Layout.fillWidth: true }

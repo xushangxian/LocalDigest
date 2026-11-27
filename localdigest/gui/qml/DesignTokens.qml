@@ -196,32 +196,222 @@ QtObject {
         focusRing: "#A8C8E8", shadow: "#000000", scrim: "#99000000"
     })
 
-    // 四套主题的展示名 + 品牌主色（设置页色块用）
+    // ------------------------------------- 主题 5~11：综合.html 主题色库 v1.1
+    // 色值取自「小安鱼篓 AnBasket · 主题色库 v1.1」（综合.html）的 CSS 变量块。
+    // 手册主色压白字普遍不足 AA，accent 一律取 primary-deep 并按需再加深；
+    // midnight 是手册里唯一的深色主题，由 bridge 的 dark 标记切到 Theme.isDark。
+    // 每套主题浅/深两套色板由同一函数构造，状态色在深浅模式下保持语义一致。
+    function makeThemePalette(cfg) {
+        var dark = cfg.dark === true
+        return {
+            panelBg: cfg.paper,
+            surface: cfg.surface,
+            surfaceSunken: cfg.sunken,
+            surfaceHover: cfg.hover,
+            textMain: cfg.ink,
+            muted: cfg.muted,
+            faint: cfg.faint,
+            subtle: cfg.subtle,
+            brand: cfg.brand,
+            brandHover: cfg.brandHover,
+            brandSoft: cfg.brandSoft,
+            accent: cfg.accent,
+            accentHover: cfg.accentHover,
+            accentPressed: cfg.accentPressed,
+            accentSoft: cfg.brandSoft,
+            buttonPrimary: cfg.accent,
+            buttonPrimaryHover: cfg.accentHover,
+            danger: dark ? "#FCA5A5" : "#DC2626",
+            dangerBg: dark ? "#3F1D1D" : "#FEF2F2",
+            success: dark ? "#86EFAC" : "#15803D",
+            successBg: dark ? "#163A26" : "#F0FDF4",
+            successBright: dark ? "#4ADE80" : "#16A34A",
+            warning: dark ? "#FCD34D" : "#B45309",
+            warningBg: dark ? "#3D2E12" : "#FFFBEB",
+            warningBright: dark ? "#FBBF24" : "#D97706",
+            info: cfg.accent,
+            infoBg: cfg.brandSoft,
+            border: cfg.border,
+            borderStrong: cfg.borderStrong,
+            focusRing: cfg.accent,
+            shadow: dark ? "#000000" : cfg.ink,
+            scrim: dark ? "#99000000" : (cfg.ink + "66")
+        }
+    }
+
+    // 主题 5：霜霭 · 黛紫（dusk）
+    readonly property var duskLightPalette: makeThemePalette({
+        dark: false,
+        paper: "#FFFFFF", surface: "#FFFFFF", sunken: "#F1EFF7", hover: "#FAF8FE",
+        ink: "#332C52", muted: "#6B6489", faint: "#736C90", subtle: "#807999",
+        brand: "#6B62A6", brandHover: "#544B8B", brandSoft: "#E8E4F5",
+        accent: "#544B8B", accentHover: "#453D74", accentPressed: "#352E5B",
+        border: "#E2DEEF", borderStrong: "#CFC8E4"
+    })
+    readonly property var duskDarkPalette: makeThemePalette({
+        dark: true,
+        paper: "#1E1A33", surface: "#2B2547", sunken: "#151127", hover: "#352E55",
+        ink: "#DDD8F0", muted: "#BFB9E6", faint: "#A9A2D2", subtle: "#6E688F",
+        brand: "#A79FDF", brandHover: "#C9C2F0", brandSoft: "#37305C",
+        accent: "#A79FDF", accentHover: "#C9C2F0", accentPressed: "#8B82C7",
+        border: "#3E365F", borderStrong: "#574E7D"
+    })
+
+    // 主题 6：樱序 · 藕粉（sakura）—— 手册 deep #B85A68 对白 4.47 略低，再压深到 #B05160
+    readonly property var sakuraLightPalette: makeThemePalette({
+        dark: false,
+        paper: "#FFFFFF", surface: "#FFFFFF", sunken: "#FBF1F2", hover: "#FFF8F8",
+        ink: "#4C2B33", muted: "#8A5F6C", faint: "#8A5F6C", subtle: "#9B7280",
+        brand: "#D2717F", brandHover: "#B85A68", brandSoft: "#FBE6EB",
+        accent: "#B05160", accentHover: "#9A4553", accentPressed: "#7F3845",
+        border: "#F0DBDA", borderStrong: "#E0BDBD"
+    })
+    readonly property var sakuraDarkPalette: makeThemePalette({
+        dark: true,
+        paper: "#2A1420", surface: "#3A1C2B", sunken: "#1F0F18", hover: "#452336",
+        ink: "#F2D9DC", muted: "#E5B4BF", faint: "#C995A5", subtle: "#8F6675",
+        brand: "#E98BA4", brandHover: "#F6C9D3", brandSoft: "#4A2534",
+        accent: "#F0B7C6", accentHover: "#F8D3DC", accentPressed: "#E98BA4",
+        border: "#5A3040", borderStrong: "#704256"
+    })
+
+    // 主题 7：沙丘 · 焦糖奶（camel）
+    readonly property var camelLightPalette: makeThemePalette({
+        dark: false,
+        paper: "#FFFFFF", surface: "#FFFFFF", sunken: "#F7EFE1", hover: "#FDF8EF",
+        ink: "#4B3A2A", muted: "#796653", faint: "#796653", subtle: "#94806A",
+        brand: "#A9764B", brandHover: "#8B5E38", brandSoft: "#F4E7D4",
+        accent: "#8B5E38", accentHover: "#75502F", accentPressed: "#5E4026",
+        border: "#EADCC3", borderStrong: "#D8C5A6"
+    })
+    readonly property var camelDarkPalette: makeThemePalette({
+        dark: true,
+        paper: "#241A12", surface: "#35271C", sunken: "#17100B", hover: "#40301F",
+        ink: "#EEDFC6", muted: "#E3C9A4", faint: "#C4A681", subtle: "#8A745F",
+        brand: "#D1A271", brandHover: "#E7C49C", brandSoft: "#4A3524",
+        accent: "#D1A271", accentHover: "#E7C49C", accentPressed: "#B08356",
+        border: "#4E3925", borderStrong: "#6B5038"
+    })
+
+    // 主题 8：潮汐 · 湖水青（tide）
+    readonly property var tideLightPalette: makeThemePalette({
+        dark: false,
+        paper: "#FFFFFF", surface: "#FFFFFF", sunken: "#EAF2F4", hover: "#F6FAFB",
+        ink: "#22454E", muted: "#5C7A82", faint: "#5C7A82", subtle: "#6E8B92",
+        brand: "#2C8AA0", brandHover: "#22707F", brandSoft: "#DCEDEF",
+        accent: "#22707F", accentHover: "#1D5D6A", accentPressed: "#164A55",
+        border: "#D6E5E8", borderStrong: "#BDD3D9"
+    })
+    readonly property var tideDarkPalette: makeThemePalette({
+        dark: true,
+        paper: "#10272D", surface: "#1B3B43", sunken: "#0A1D22", hover: "#244B55",
+        ink: "#CBE3E7", muted: "#A6D3DC", faint: "#8FBCC6", subtle: "#5E7B84",
+        brand: "#6FBFD0", brandHover: "#A3DCE7", brandSoft: "#1D444E",
+        accent: "#8FD3E0", accentHover: "#B8E7F0", accentPressed: "#6FBFD0",
+        border: "#2B5059", borderStrong: "#3F6B75"
+    })
+
+    // 主题 9：暮橘 · 落日陶（terra）
+    readonly property var terraLightPalette: makeThemePalette({
+        dark: false,
+        paper: "#FFFFFF", surface: "#FFFFFF", sunken: "#F8EDE3", hover: "#FDF6EF",
+        ink: "#4B2E22", muted: "#7E6256", faint: "#7E6256", subtle: "#97786A",
+        brand: "#C2603F", brandHover: "#A44C2F", brandSoft: "#F7E2D5",
+        accent: "#A44C2F", accentHover: "#8A3F27", accentPressed: "#70331F",
+        border: "#EFD8C5", borderStrong: "#DCBCA4"
+    })
+    readonly property var terraDarkPalette: makeThemePalette({
+        dark: true,
+        paper: "#261610", surface: "#3A241A", sunken: "#180E09", hover: "#452C1F",
+        ink: "#F0D9C9", muted: "#EFBB9F", faint: "#D19C7C", subtle: "#97786A",
+        brand: "#E08B68", brandHover: "#F2B392", brandSoft: "#4C2D1E",
+        accent: "#EBA781", accentHover: "#F5C6A9", accentPressed: "#D98862",
+        border: "#543323", borderStrong: "#704730"
+    })
+
+    // 主题 10：青瓷 · 釉里蓝（celadon）
+    readonly property var celadonLightPalette: makeThemePalette({
+        dark: false,
+        paper: "#FFFFFF", surface: "#FFFFFF", sunken: "#EDF1F3", hover: "#F7FAFB",
+        ink: "#2C3E47", muted: "#5F7480", faint: "#5F7480", subtle: "#74868F",
+        brand: "#4E7183", brandHover: "#3B5A69", brandSoft: "#E1EAEF",
+        accent: "#3B5A69", accentHover: "#2F4A56", accentPressed: "#253B45",
+        border: "#DAE3E7", borderStrong: "#C1D1D9"
+    })
+    readonly property var celadonDarkPalette: makeThemePalette({
+        dark: true,
+        paper: "#16232A", surface: "#24343C", sunken: "#0D181D", hover: "#2E414A",
+        ink: "#D2E0E6", muted: "#A9C2CE", faint: "#92AEBB", subtle: "#687D88",
+        brand: "#8FB2C4", brandHover: "#BCD4E0", brandSoft: "#2B414C",
+        accent: "#9FC2D2", accentHover: "#C7DFE9", accentPressed: "#7EA6B8",
+        border: "#344C57", borderStrong: "#466573"
+    })
+
+    // 主题 11：墨夜 · 深海（midnight，手册唯一的深色主题）
+    readonly property var midnightLightPalette: makeThemePalette({
+        dark: false,
+        paper: "#FFFFFF", surface: "#FFFFFF", sunken: "#EAF2F4", hover: "#F6FAFB",
+        ink: "#22454E", muted: "#5C7B83", faint: "#5C7B83", subtle: "#8FA7AD",
+        brand: "#2C8AA0", brandHover: "#22707F", brandSoft: "#DCEDEF",
+        accent: "#22707F", accentHover: "#1D5D6A", accentPressed: "#164A55",
+        border: "#D6E5E8", borderStrong: "#BDD3D9"
+    })
+    readonly property var midnightDarkPalette: makeThemePalette({
+        dark: true,
+        paper: "#152229", surface: "#1D2E36", sunken: "#0F1A20", hover: "#22363E",
+        ink: "#E4EFEC", muted: "#8FA7AD", faint: "#8FA7AD", subtle: "#3E6673",
+        brand: "#4FBFAE", brandHover: "#7FD0C2", brandSoft: "#1B3A35",
+        accent: "#4FBFAE", accentHover: "#7FD0C2", accentPressed: "#3E9C8D",
+        border: "#2C414A", borderStrong: "#3E5B66"
+    })
+
+    // 11 套主题的展示名 + 品牌主色（设置页色块用）
     readonly property var themes: [
-        { key: "bamboo", label: "暖竹青", color: "#4C9A8A" },
-        { key: "pink",   label: "桃夭粉", color: "#E98BA4" },
-        { key: "ink",    label: "黑白墨", color: "#3D3A35" },
-        { key: "blue",   label: "晴湖蓝", color: "#6E9FD6" }
+        { key: "bamboo",   label: "暖竹青", color: "#4C9A8A" },
+        { key: "pink",     label: "桃夭粉", color: "#E98BA4" },
+        { key: "ink",      label: "黑白墨", color: "#3D3A35" },
+        { key: "blue",     label: "晴湖蓝", color: "#6E9FD6" },
+        { key: "dusk",     label: "霜霭紫", color: "#6B62A6" },
+        { key: "sakura",   label: "樱序粉", color: "#D2717F" },
+        { key: "camel",    label: "沙丘棕", color: "#A9764B" },
+        { key: "tide",     label: "潮汐青", color: "#2C8AA0" },
+        { key: "terra",    label: "暮橘陶", color: "#C2603F" },
+        { key: "celadon",  label: "青瓷蓝", color: "#4E7183" },
+        { key: "midnight", label: "墨夜深", color: "#4FBFAE" }
     ]
 
     readonly property bool defaultDark: false
 
     function palette(dark, theme) {
         switch (theme || "bamboo") {
-        case "pink":  return dark ? tokens.pinkDarkPalette  : tokens.pinkLightPalette
-        case "ink":   return dark ? tokens.inkDarkPalette   : tokens.inkLightPalette
-        case "blue":  return dark ? tokens.blueDarkPalette  : tokens.blueLightPalette
-        default:      return dark ? tokens.darkPalette      : tokens.lightPalette
+        case "pink":     return dark ? tokens.pinkDarkPalette     : tokens.pinkLightPalette
+        case "ink":      return dark ? tokens.inkDarkPalette      : tokens.inkLightPalette
+        case "blue":     return dark ? tokens.blueDarkPalette     : tokens.blueLightPalette
+        case "dusk":     return dark ? tokens.duskDarkPalette     : tokens.duskLightPalette
+        case "sakura":   return dark ? tokens.sakuraDarkPalette   : tokens.sakuraLightPalette
+        case "camel":    return dark ? tokens.camelDarkPalette    : tokens.camelLightPalette
+        case "tide":     return dark ? tokens.tideDarkPalette     : tokens.tideLightPalette
+        case "terra":    return dark ? tokens.terraDarkPalette    : tokens.terraLightPalette
+        case "celadon":  return dark ? tokens.celadonDarkPalette  : tokens.celadonLightPalette
+        case "midnight": return dark ? tokens.midnightDarkPalette : tokens.midnightLightPalette
+        default:         return dark ? tokens.darkPalette         : tokens.lightPalette
         }
     }
 
     // 主题对应的侧边栏 logo 文件（相对 qml 目录）
     function logoFor(theme) {
         switch (theme || "bamboo") {
-        case "pink": return "logo_pink.png"
-        case "ink":  return "logo_ink.png"
-        case "blue": return "logo_blue.png"
-        default:     return "logo.png"
+        case "pink":     return "logo_pink.png"
+        case "ink":      return "logo_ink.png"
+        case "blue":     return "logo_blue.png"
+        case "dusk":     return "logo_dusk.png"
+        case "sakura":   return "logo_sakura.png"
+        case "camel":    return "logo_camel.png"
+        case "tide":     return "logo_tide.png"
+        case "terra":    return "logo_terra.png"
+        case "celadon":  return "logo_celadon.png"
+        case "midnight": return "logo_midnight.png"
+        default:         return "logo.png"
         }
     }
 

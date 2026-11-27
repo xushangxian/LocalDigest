@@ -75,6 +75,8 @@ Item {
         // 等未赋值属性会随主题自动重算。注意下面的 accent/panelBg 赋值会
         // 打断各自的绑定，所以每次 applyTheme 都必须为当前主题重算并重新赋值。
         Theme.themeName = root.bridge.themeName
+        // 墨夜是深色主题：isDark 必须先写，brand/accentSoft 等绑定色板才会切到深色
+        Theme.isDark = root.bridge.isDarkTheme === true
         Theme.accent = root.bridge.accentColor
         Theme.accentHover = Qt.darker(root.bridge.accentColor, 1.12)
         Theme.accentPressed = Qt.darker(root.bridge.accentColor, 1.25)

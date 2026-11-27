@@ -58,12 +58,14 @@ Components.EButton {
     }
 
     textColor: {
-        if (selected) return "#FFFFFF"
+        // 深色主题（墨夜）的 accent/buttonPrimary 是浅色底，文字必须走 onAccent；
+        // 浅色主题 onAccent 仍是白色，旧视觉不变。
+        if (selected) return Theme.onAccent
         switch (variant) {
         case "secondary": return Theme.textMain
         case "ghost": return Theme.muted
         case "danger": return Theme.danger
-        default: return "#FFFFFF"
+        default: return Theme.onAccent
         }
     }
 

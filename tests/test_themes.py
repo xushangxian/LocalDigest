@@ -1,4 +1,4 @@
-"""四套品牌主题：持久化、色板对比度、图标文件完整性。"""
+"""11 套品牌主题：持久化、色板对比度、图标文件完整性。"""
 from __future__ import annotations
 
 from pathlib import Path
@@ -11,7 +11,10 @@ from localdigest.gui.qml_bridge import _THEMES, Backend
 ROOT = Path(__file__).resolve().parents[1]
 QML = ROOT / "localdigest" / "gui" / "qml"
 
-ALL_THEMES = ("bamboo", "pink", "ink", "blue")
+ALL_THEMES = (
+    "bamboo", "pink", "ink", "blue",
+    "dusk", "sakura", "camel", "tide", "terra", "celadon", "midnight",
+)
 
 
 # ------------------------------------------------------------------ 对比度
@@ -34,20 +37,39 @@ THEME_ACCENTS = {
     "pink": "#A34C66",
     "ink": "#1C1A17",
     "blue": "#3A5D88",
+    "dusk": "#544B8B",
+    "sakura": "#B05160",
+    "camel": "#8B5E38",
+    "tide": "#22707F",
+    "terra": "#A44C2F",
+    "celadon": "#3B5A69",
+    # 墨夜是深色主题：accent 是浅色，按对深底 #152229 校验
+    "midnight": "#4FBFAE",
 }
 THEME_TEXT = {
     "bamboo": "#2F4F4A",
     "pink": "#6E3247",
     "ink": "#1C1A17",
     "blue": "#1F3B5E",
+    "dusk": "#332C52",
+    "sakura": "#4C2B33",
+    "camel": "#4B3A2A",
+    "tide": "#22454E",
+    "terra": "#4B2E22",
+    "celadon": "#2C3E47",
+    "midnight": "#E4EFEC",
 }
+
+
+DARK_THEMES = {"midnight"}
 
 
 @pytest.mark.parametrize("theme", ALL_THEMES)
 def test_theme_accent_and_text_meet_aa(theme: str) -> None:
-    """每套主题的强调色/正文色对白底至少 4.5:1（WCAG AA）。"""
-    assert _contrast(THEME_ACCENTS[theme], "#FFFFFF") >= 4.5
-    assert _contrast(THEME_TEXT[theme], "#FFFFFF") >= 4.5
+    """强调色/正文色对本主题底色至少 4.5:1（WCAG AA）；深色主题按深底校验。"""
+    bg = _THEMES[theme]["bg"] if theme in DARK_THEMES else "#FFFFFF"
+    assert _contrast(THEME_ACCENTS[theme], bg) >= 4.5
+    assert _contrast(THEME_TEXT[theme], bg) >= 4.5
     # bridge 里的 accent 必须与设计令牌一致，否则界面与色点不配套
     assert _THEMES[theme]["accent"].upper() == THEME_ACCENTS[theme]
 
@@ -71,6 +93,13 @@ def test_get_appearance_rejects_bad_theme(monkeypatch) -> None:
     monkeypatch.setattr(settings, "load_settings",
                         lambda: {"appearance": {"theme": "evil"}})
     assert settings.get_appearance()["theme"] == "bamboo"
+
+
+def test_theme_list_matches_settings_whitelist() -> None:
+    """设置页选择器与持久化白名单必须同步，否则选完保存会回退默认主题。"""
+    keys = [item["key"] for item in _bridge().themeList()]
+    assert set(keys) == set(settings.THEME_KEYS)
+    assert len(keys) == len(ALL_THEMES)
 
 
 # ------------------------------------------------------------------ 图标文件
@@ -139,10 +168,24 @@ def test_backend_rejects_unknown_theme() -> None:
 def test_theme_cycles_back_to_default() -> None:
     """切一圈再回 bamboo，所有图标文件名回到无后缀版本。"""
     b = _bridge()
-    for name in ("pink", "ink", "blue", "bamboo"):
-        b.applyTheme(name)
+    for name in ALL_THEMES:
+        assert b.applyTheme(name) is True
+    b.applyTheme("bamboo")
     assert b.themeName == "bamboo"
     assert b.logoSource == "logo.png"
     assert b.windowIconFile == "app.ico"
     assert b.trayIconFile == "tray.png"
     assert b.accentColor == "#2F6F63"
+
+
+def test_midnight_is_dark_theme() -> None:
+    """墨夜走深色色板，其余主题保持浅色。"""
+    b = _bridge()
+    assert b.isDarkTheme is False
+    b.applyTheme("midnight")
+    assert b.isDarkTheme is True
+    assert b.bgColor == "#152229"
+    assert b.logoSource == "logo_midnight.png"
+    b.applyTheme("dusk")
+    assert b.isDarkTheme is False
+    assert b.bgColor == "#ffffff"
