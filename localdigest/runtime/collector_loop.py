@@ -328,8 +328,18 @@ def _run_round_unlocked(backend=None) -> CollectResult:
 # ---------------------------------------------------------------- 循环
 
 def collect_loop(interval: int | None = None,
-                 refresh_interval: int | None = None) -> None:
-    """阻塞式周期循环；单轮失败不中断。每轮重读设置里的间隔。"""
+                 refresh_interval: int | None = None,
+                 *, startup_delay: float | None = None) -> None:
+    """阻塞式周期循环；单轮失败不中断。每轮重读设置里的间隔。
+
+    ``startup_delay``：冷启动宽限期。GUI 首屏要编译 QML、构建场景图，此时
+    若立刻跑三平台解密 + 全量扫描会把 CPU 占满、界面卡住数秒。宽限期内只
+    休眠不干活，让界面先响应。传 0 可关闭（测试/无界面脚本用）。
+    """
+    delay = config.startup_delay if startup_delay is None else startup_delay
+    if delay and delay > 0:
+        time.sleep(delay)
+        runlog.log(f"启动宽限期 {delay:.0f}s 结束，开始首轮采集")
     last_refresh = 0.0
     while True:
         iv = settings.get_intervals()

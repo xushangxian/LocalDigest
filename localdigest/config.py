@@ -28,6 +28,13 @@ def _getint(name: str, default: int) -> int:
         return default
 
 
+def _getfloat(name: str, default: float) -> float:
+    try:
+        return float(os.getenv(name, default))
+    except (TypeError, ValueError):
+        return default
+
+
 @dataclass
 class Config:
     host: str = os.getenv("LOCALDIGEST_HOST", "127.0.0.1")
@@ -48,6 +55,11 @@ class Config:
     msg_db_path: str = os.getenv("LOCALDIGEST_MSG_DB", "data/nt_msg.plain")
     group_names_file: str = os.getenv("LOCALDIGEST_GROUP_NAMES", "data/group_names.json")
     scan_interval: int = _getint("LOCALDIGEST_SCAN_INTERVAL", 60)
+    # 启动宽限期：GUI/QML 首屏加载期不做解密+全量扫描，避免冷启动 CPU 尖峰。
+    # 0 = 关闭宽限（测试/服务脚本用）；默认 6 秒覆盖 QML 组件初始化。
+    startup_delay: float = _getfloat("LOCALDIGEST_STARTUP_DELAY", 6.0)
+    # 后台取钥线程启动额外延后（与采集线程错峰，进一步分散冷启动负载）。
+    key_capture_delay: float = _getfloat("LOCALDIGEST_KEY_DELAY", 12.0)
 
     # 定时刷新（重新解密 QQ 源库刷新明文快照，纳入新消息，含 WAL）
     qq_db_source: str = os.getenv("LOCALDIGEST_QQ_DB", "")

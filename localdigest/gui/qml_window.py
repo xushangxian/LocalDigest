@@ -273,8 +273,13 @@ class DesktopNotifier(QObject):
             or self._window.visibility() == QWindow.Minimized
 
     def _check_pending(self) -> None:
+        # 复用 QmlWindow._status_timer 已刷新的 pendingCount，不再单独查库：
+        # 原实现每 5s 额外做一次 pending_count() SQL，与角标刷新重复。
+        # backend 在窗口构造时已同步一次真实值，基线不会从 0 误报。
         try:
-            n = int(self._facade.pending_count() or 0)
+            backend = getattr(self._window, "backend", None)
+            n = int(backend.pendingCount) if backend is not None \
+                else int(self._facade.pending_count() or 0)
         except Exception:  # noqa: BLE001
             return
         cfg = self._notify_config()

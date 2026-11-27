@@ -513,15 +513,29 @@ class LocalFacade:
         return config.port
 
     def start_background(self):
-        """启动后台采集与自动取钥（daemon 线程，生命周期与 GUI 进程一致）。"""
+        """启动后台采集与自动取钥（daemon 线程，生命周期与 GUI 进程一致）。
+
+        两个线程都先经历一段启动宽限期，且取钥线程比采集线程更晚：冷启动时
+        QML 编译 + 三平台解密 + frida 挂进程若挤在同一秒，CPU 会瞬间跑满、
+        首屏卡顿。错峰后界面先可用，重活依次铺开。
+        """
         import threading
 
         from localdigest import runlog
+        from localdigest.config import config
         from localdigest.worker import auto_capture_qq_key, collect_loop
 
         threading.Thread(target=collect_loop, daemon=True).start()
-        runlog.log("后台采集线程已启动")
-        threading.Thread(target=auto_capture_qq_key, daemon=True).start()
+        runlog.log(f"后台采集线程已启动（宽限期 {config.startup_delay:.0f}s）")
+
+        def _delayed_key_capture():
+            if config.key_capture_delay > 0:
+                time.sleep(config.key_capture_delay)
+            auto_capture_qq_key()
+
+        import time
+        threading.Thread(target=_delayed_key_capture, daemon=True).start()
+        runlog.log(f"自动取钥线程已启动（宽限期 {config.key_capture_delay:.0f}s）")
 
     def log_session_header(self):
         """启动时把排障必需的环境信息写进日志（换机器取钥失败时先看这里）。"""
@@ -540,10 +554,11 @@ class LocalFacade:
             admin = bool(ctypes.windll.shell32.IsUserAnAdmin())
         except Exception:  # noqa: BLE001
             admin = False
-        frida_ver = "未安装"
+        # 只探可用性不真 import：冷启动首屏阶段加载 frida（含原生扩展）要
+        # 几十毫秒，取钥线程稍后会自己 import。find_spec 足够回答「装没装」。
         try:
-            import frida
-            frida_ver = getattr(frida, "__version__", "未知")
+            import importlib.util
+            frida_ver = "已安装" if importlib.util.find_spec("frida") else "未安装"
         except Exception as e:  # noqa: BLE001
             frida_ver = f"不可用（{type(e).__name__}: {e}）"
         runlog.log("=" * 60)

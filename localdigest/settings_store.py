@@ -14,6 +14,7 @@
 
 from __future__ import annotations
 
+import copy
 import json
 import os
 from pathlib import Path
@@ -33,14 +34,41 @@ def accounts_path() -> Path:
     return Path(config.data_dir) / "accounts.json"
 
 
+# 配置读取缓存：一轮扫描会 get_intervals / effective_peers / effective_start_time /
+# effective_peer_ranges / media / llm / batch / context 十几次，原先每次都 read_text
+# + json.loads 两个文件，冷启动和每轮都白做十几遍磁盘 IO。用 (mtime_ns, size) 做
+# 指纹：文件被外部改动会立即失效；本进程写入时由 _write_json 主动清缓存。
+_json_cache: dict[str, tuple[tuple[int, int], dict]] = {}
+
+
+def _clear_json_cache(p: Path | None = None) -> None:
+    if p is None:
+        _json_cache.clear()
+    else:
+        _json_cache.pop(str(p), None)
+
+
 def _read_json(p: Path) -> dict:
-    if not p.exists():
+    key = str(p)
+    try:
+        st = p.stat()
+        sig = (st.st_mtime_ns, st.st_size)
+    except OSError:
+        _json_cache.pop(key, None)
         return {}
+    cached = _json_cache.get(key)
+    if cached is not None and cached[0] == sig:
+        return cached[1]
     try:
         data = json.loads(p.read_text(encoding="utf-8"))
     except (json.JSONDecodeError, OSError):
+        _json_cache.pop(key, None)
         return {}
-    return data if isinstance(data, dict) else {}
+    result = data if isinstance(data, dict) else {}
+    _json_cache[key] = (sig, result)
+    # 必须返回深拷贝：registry() 会 setdefault、set_active() 会改 active，
+    # 直接交出缓存对象会让「未落盘的临时改动」污染后续所有读取。
+    return copy.deepcopy(result)
 
 
 def _write_json(p: Path, data: dict) -> dict:
@@ -48,6 +76,9 @@ def _write_json(p: Path, data: dict) -> dict:
     tmp = p.with_suffix(".tmp")
     tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
     os.replace(tmp, p)
+    # os.replace 后 mtime 会变，但同一次调用内紧接着读可能落在同一时间片；
+    # 主动失效，保证「刚保存就生效」。
+    _clear_json_cache(p)
     return data
 
 
