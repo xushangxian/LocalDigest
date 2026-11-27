@@ -37,20 +37,37 @@ from localdigest.gui import fmt
 QML_IMPORT_NAME = "LocalDigest"
 QML_IMPORT_MAJOR_VERSION = 1
 
-# 四套品牌主题。与 settings.THEME_KEYS / DesignTokens.qml.themes 保持一致。
+# 11 套品牌主题。与 settings.THEME_KEYS / DesignTokens.qml.themes 保持一致。
+# 前四套为原有主题，后七套取自「小安鱼篓 AnBasket · 主题色库 v1.1」（综合.html）。
 # 注意：本层按架构约定不得 import settings 业务模块，故在此重复一份元信息；
 # 主题 key 从 facade.appearance()["theme"] 读取（那里已做白名单校验）。
 # accent / bg_color 用于 Main.qml 的 applyTheme()——Theme 单例属性被赋值后会
 # 断开 palette 绑定，所以切主题时必须连同这两个值一起重算并重新赋值。
+# dark=True 的主题（墨夜）走深色色板，Main.qml 会同步设置 Theme.isDark。
 _THEMES: dict[str, dict[str, str]] = {
-    "bamboo": {"label": "暖竹青", "accent": "#2F6F63", "bg": "#ffffff",
-               "logo": "logo.png", "ico": "app.ico", "tray": "tray.png"},
-    "pink":   {"label": "桃夭粉", "accent": "#A34C66", "bg": "#ffffff",
-               "logo": "logo_pink.png", "ico": "app_pink.ico", "tray": "tray_pink.png"},
-    "ink":    {"label": "黑白墨", "accent": "#1C1A17", "bg": "#ffffff",
-               "logo": "logo_ink.png", "ico": "app_ink.ico", "tray": "tray_ink.png"},
-    "blue":   {"label": "晴湖蓝", "accent": "#3A5D88", "bg": "#ffffff",
-               "logo": "logo_blue.png", "ico": "app_blue.ico", "tray": "tray_blue.png"},
+    "bamboo":   {"label": "暖竹青", "accent": "#2F6F63", "bg": "#ffffff",
+                 "logo": "logo.png", "ico": "app.ico", "tray": "tray.png"},
+    "pink":     {"label": "桃夭粉", "accent": "#A34C66", "bg": "#ffffff",
+                 "logo": "logo_pink.png", "ico": "app_pink.ico", "tray": "tray_pink.png"},
+    "ink":      {"label": "黑白墨", "accent": "#1C1A17", "bg": "#ffffff",
+                 "logo": "logo_ink.png", "ico": "app_ink.ico", "tray": "tray_ink.png"},
+    "blue":     {"label": "晴湖蓝", "accent": "#3A5D88", "bg": "#ffffff",
+                 "logo": "logo_blue.png", "ico": "app_blue.ico", "tray": "tray_blue.png"},
+    "dusk":     {"label": "霜霭紫", "accent": "#544B8B", "bg": "#ffffff",
+                 "logo": "logo_dusk.png", "ico": "app_dusk.ico", "tray": "tray_dusk.png"},
+    "sakura":   {"label": "樱序粉", "accent": "#B05160", "bg": "#ffffff",
+                 "logo": "logo_sakura.png", "ico": "app_sakura.ico", "tray": "tray_sakura.png"},
+    "camel":    {"label": "沙丘棕", "accent": "#8B5E38", "bg": "#ffffff",
+                 "logo": "logo_camel.png", "ico": "app_camel.ico", "tray": "tray_camel.png"},
+    "tide":     {"label": "潮汐青", "accent": "#22707F", "bg": "#ffffff",
+                 "logo": "logo_tide.png", "ico": "app_tide.ico", "tray": "tray_tide.png"},
+    "terra":    {"label": "暮橘陶", "accent": "#A44C2F", "bg": "#ffffff",
+                 "logo": "logo_terra.png", "ico": "app_terra.ico", "tray": "tray_terra.png"},
+    "celadon":  {"label": "青瓷蓝", "accent": "#3B5A69", "bg": "#ffffff",
+                 "logo": "logo_celadon.png", "ico": "app_celadon.ico", "tray": "tray_celadon.png"},
+    "midnight": {"label": "墨夜深", "accent": "#4FBFAE", "bg": "#152229", "dark": "1",
+                 "logo": "logo_midnight.png", "ico": "app_midnight.ico",
+                 "tray": "tray_midnight.png"},
 }
 DEFAULT_THEME = "bamboo"
 
@@ -1978,8 +1995,13 @@ class Backend(QObject):
 
     @Property(str, notify=appearanceChanged)
     def themeName(self) -> str:  # noqa: N802
-        """当前主题 key（bamboo / pink / ink / blue）。"""
+        """当前主题 key；可选值见 _THEMES（共 11 套）。"""
         return self._theme
+
+    @Property(bool, notify=appearanceChanged)
+    def isDarkTheme(self) -> bool:  # noqa: N802
+        """当前主题是否为深色系（墨夜），供 Main.qml 设置 Theme.isDark。"""
+        return _THEMES[self._theme].get("dark") == "1"
 
     @Property(str, notify=appearanceChanged)
     def logoSource(self) -> str:  # noqa: N802
