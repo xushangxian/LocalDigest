@@ -14,10 +14,10 @@ QtObject {
     id: theme
 
     property bool isDark: DesignTokens.defaultDark
-    // 主题名由设置页写入（QML 单例属性只能从 QML 侧赋值），默认暖竹青。
+    // 主题名由设置页写入（QML 单例属性只能从 QML 侧赋值），默认晴湖蓝。
     // palette 是依赖属性：themeName 一变，所有读 Theme.brand/accent/... 的
     // 绑定会自动重算，无需逐页刷新。
-    property string themeName: "bamboo"
+    property string themeName: "blue"
     readonly property var palette: DesignTokens.palette(isDark, themeName)
     // 当前主题的侧边栏 logo 文件名（相对 qml 目录）
     readonly property string logoSource: DesignTokens.logoFor(themeName)
@@ -37,9 +37,11 @@ QtObject {
     property color buttonPrimary: palette.buttonPrimary
     property color buttonPrimaryHover: palette.buttonPrimaryHover
     // 强调色上的文字（浅色主题为白，深色主题为深墨）。
-    property color onAccent: isDark ? "#0B0E15" : "#FFFFFF"
+    // 注意：不能用 onAccent / onBrand 命名！QML 会把 `onXxx` 当作属性 xxx 的
+    // 信号处理器，导致取值恒为透明黑（曾让所有主按钮文字变黑）。
+    property color accentText: isDark ? "#0B0E15" : "#FFFFFF"
     // 品牌亮色底上的文字：白字会低于 AA，今日格子使用深墨色。
-    property color onBrand: isDark ? "#0B1220" : "#142B27"
+    property color brandText: isDark ? "#0B1220" : "#142B27"
 
     property color textMain: palette.textMain
     property color muted: palette.muted

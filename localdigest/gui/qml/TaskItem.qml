@@ -138,7 +138,7 @@ Item {
                     width: 12
                     height: 12
                     strokeWidth: 2
-                    color: Theme.onAccent
+                    color: Theme.accentText
                     visible: task.done
                 }
             }

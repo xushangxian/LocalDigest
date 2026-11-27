@@ -310,12 +310,12 @@ def get_always_on_top() -> bool:
 # ---------------------------------------------------------------- 外观
 
 #: 11 套品牌主题：前四套为原有主题，后七套取自综合.html 的主题色库 v1.1。
-#: 非法/旧值一律回退暖竹青，避免 QML 拿不到配色。
+#: 非法/旧值一律回退晴湖蓝（默认主题），避免 QML 拿不到配色。
 THEME_KEYS = (
     "bamboo", "pink", "ink", "blue",
     "dusk", "sakura", "camel", "tide", "terra", "celadon", "midnight",
 )
-DEFAULT_THEME = "bamboo"
+DEFAULT_THEME = "blue"
 #: 每套主题的招牌色，供设置页色块展示；与 DesignTokens.qml.themes 保持一致。
 THEME_COLORS = {
     "bamboo": "#4C9A8A",
@@ -323,7 +323,7 @@ THEME_COLORS = {
     "ink": "#3D3A35",
     "blue": "#6E9FD6",
     "dusk": "#6B62A6",
-    "sakura": "#D2717F",
+    "sakura": "#D9477A",
     "camel": "#A9764B",
     "tide": "#2C8AA0",
     "terra": "#C2603F",
@@ -350,7 +350,7 @@ def get_appearance() -> dict:
     return {
         "bg_color": env.get("bg_color", "#ffffff"),
         "opacity": max(0.1, min(1.0, opacity)),
-        "accent": env.get("accent", "#2F6F63"),
+        "accent": env.get("accent", "#3A5D88"),
         "font_size": max(12, min(20, font_size)),
         "theme": normalize_theme(env.get("theme")),
     }

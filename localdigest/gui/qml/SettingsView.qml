@@ -49,7 +49,7 @@ Item {
     property bool dueRemind: true
     property string dueMinutes: "30"
     property string bgColor: "#ffffff"
-    property string accent: "#2F6F63"
+    property string accent: "#3A5D88"
     property int fontSizeValue: 12
     property real opacityValue: 0.97
     property string peerSearch: ""
@@ -129,7 +129,7 @@ Item {
         quietEnd = pu.quiet_end || ""
         var a = s.appearance || {}
         bgColor = a.bg_color || "#ffffff"
-        accent = a.accent || "#2F6F63"
+        accent = a.accent || "#3A5D88"
         fontSizeValue = a.font_size || 12
         opacityValue = a.opacity || 0.97
         // 主题选项从 bridge 读，避免 QML 侧重复一份配色常量

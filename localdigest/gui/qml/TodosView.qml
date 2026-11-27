@@ -30,7 +30,7 @@ Item {
             AppButton {
                 text: "新建任务"
                 variant: "primary"
-                textColor: Theme.onAccent
+                textColor: Theme.accentText
                 onClicked: sheet.openNew()
             }
         }

@@ -38,7 +38,7 @@ THEME_ACCENTS = {
     "ink": "#1C1A17",
     "blue": "#3A5D88",
     "dusk": "#544B8B",
-    "sakura": "#B05160",
+    "sakura": "#A81F57",
     "camel": "#8B5E38",
     "tide": "#22707F",
     "terra": "#A44C2F",
@@ -52,7 +52,7 @@ THEME_TEXT = {
     "ink": "#1C1A17",
     "blue": "#1F3B5E",
     "dusk": "#332C52",
-    "sakura": "#4C2B33",
+    "sakura": "#5C1E38",
     "camel": "#4B3A2A",
     "tide": "#22454E",
     "terra": "#4B2E22",
@@ -77,9 +77,9 @@ def test_theme_accent_and_text_meet_aa(theme: str) -> None:
 # ------------------------------------------------------------------ 持久化
 def test_normalize_theme_falls_back() -> None:
     assert settings.normalize_theme("pink") == "pink"
-    assert settings.normalize_theme("") == "bamboo"
-    assert settings.normalize_theme("unknown") == "bamboo"
-    assert settings.normalize_theme(None) == "bamboo"
+    assert settings.normalize_theme("") == "blue"
+    assert settings.normalize_theme("unknown") == "blue"
+    assert settings.normalize_theme(None) == "blue"
 
 
 def test_get_appearance_includes_theme(monkeypatch) -> None:
@@ -92,7 +92,7 @@ def test_get_appearance_includes_theme(monkeypatch) -> None:
 def test_get_appearance_rejects_bad_theme(monkeypatch) -> None:
     monkeypatch.setattr(settings, "load_settings",
                         lambda: {"appearance": {"theme": "evil"}})
-    assert settings.get_appearance()["theme"] == "bamboo"
+    assert settings.get_appearance()["theme"] == "blue"
 
 
 def test_theme_list_matches_settings_whitelist() -> None:
@@ -147,8 +147,8 @@ def _bridge(theme: str = "bamboo") -> Backend:
 
 def test_backend_applies_and_persists_theme() -> None:
     b = _bridge()
-    assert b.themeName == "bamboo"
-    assert b.logoSource == "logo.png"
+    assert b.themeName == "blue"
+    assert b.logoSource == "logo_blue.png"
     assert b.applyTheme("pink") is True
     assert b.themeName == "pink"
     assert b.logoSource == "logo_pink.png"
@@ -162,7 +162,7 @@ def test_backend_applies_and_persists_theme() -> None:
 def test_backend_rejects_unknown_theme() -> None:
     b = _bridge()
     b.applyTheme("evil")
-    assert b.themeName == "bamboo"
+    assert b.themeName == "blue"
 
 
 def test_theme_cycles_back_to_default() -> None:

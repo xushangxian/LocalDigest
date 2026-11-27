@@ -257,22 +257,24 @@ QtObject {
         border: "#3E365F", borderStrong: "#574E7D"
     })
 
-    // 主题 6：樱序 · 藕粉（sakura）—— 手册 deep #B85A68 对白 4.47 略低，再压深到 #B05160
+    // 主题 6：樱序 · 玫粉（sakura）—— 与「桃夭粉」同为粉色但色相差明显：
+    // 桃夭粉是低饱和藕粉（#E98BA4），樱序改为偏玫红的洋粉（brand #D9477A）。
+    // accent #A81F57 对白 7.00:1，比原来的 #B05160 更深、更跳。
     readonly property var sakuraLightPalette: makeThemePalette({
         dark: false,
-        paper: "#FFFFFF", surface: "#FFFFFF", sunken: "#FBF1F2", hover: "#FFF8F8",
-        ink: "#4C2B33", muted: "#8A5F6C", faint: "#8A5F6C", subtle: "#9B7280",
-        brand: "#D2717F", brandHover: "#B85A68", brandSoft: "#FBE6EB",
-        accent: "#B05160", accentHover: "#9A4553", accentPressed: "#7F3845",
-        border: "#F0DBDA", borderStrong: "#E0BDBD"
+        paper: "#FFF9FB", surface: "#FFFFFF", sunken: "#FBE4EC", hover: "#FFF4F8",
+        ink: "#5C1E38", muted: "#8C4A66", faint: "#9A5974", subtle: "#B07D95",
+        brand: "#D9477A", brandHover: "#B3255C", brandSoft: "#FBE4EC",
+        accent: "#A81F57", accentHover: "#8F1A4A", accentPressed: "#74143C",
+        border: "#F0D3E0", borderStrong: "#E0ACC4"
     })
     readonly property var sakuraDarkPalette: makeThemePalette({
         dark: true,
-        paper: "#2A1420", surface: "#3A1C2B", sunken: "#1F0F18", hover: "#452336",
-        ink: "#F2D9DC", muted: "#E5B4BF", faint: "#C995A5", subtle: "#8F6675",
-        brand: "#E98BA4", brandHover: "#F6C9D3", brandSoft: "#4A2534",
-        accent: "#F0B7C6", accentHover: "#F8D3DC", accentPressed: "#E98BA4",
-        border: "#5A3040", borderStrong: "#704256"
+        paper: "#2E1424", surface: "#3E1C30", sunken: "#210E1B", hover: "#4A2338",
+        ink: "#FBEDEB", muted: "#F0B8CE", faint: "#E093B4", subtle: "#A66282",
+        brand: "#E35D8A", brandHover: "#F293BC", brandSoft: "#4A2338",
+        accent: "#F293BC", accentHover: "#F9D0DF", accentPressed: "#E35D8A",
+        border: "#66304A", borderStrong: "#8A4363"
     })
 
     // 主题 7：沙丘 · 焦糖奶（camel）
@@ -372,7 +374,7 @@ QtObject {
         { key: "ink",      label: "黑白墨", color: "#3D3A35" },
         { key: "blue",     label: "晴湖蓝", color: "#6E9FD6" },
         { key: "dusk",     label: "霜霭紫", color: "#6B62A6" },
-        { key: "sakura",   label: "樱序粉", color: "#D2717F" },
+        { key: "sakura",   label: "樱序粉", color: "#D9477A" },
         { key: "camel",    label: "沙丘棕", color: "#A9764B" },
         { key: "tide",     label: "潮汐青", color: "#2C8AA0" },
         { key: "terra",    label: "暮橘陶", color: "#C2603F" },
@@ -383,10 +385,10 @@ QtObject {
     readonly property bool defaultDark: false
 
     function palette(dark, theme) {
-        switch (theme || "bamboo") {
+        switch (theme || "blue") {
+        case "bamboo":   return dark ? tokens.darkPalette         : tokens.lightPalette
         case "pink":     return dark ? tokens.pinkDarkPalette     : tokens.pinkLightPalette
         case "ink":      return dark ? tokens.inkDarkPalette      : tokens.inkLightPalette
-        case "blue":     return dark ? tokens.blueDarkPalette     : tokens.blueLightPalette
         case "dusk":     return dark ? tokens.duskDarkPalette     : tokens.duskLightPalette
         case "sakura":   return dark ? tokens.sakuraDarkPalette   : tokens.sakuraLightPalette
         case "camel":    return dark ? tokens.camelDarkPalette    : tokens.camelLightPalette
@@ -394,16 +396,17 @@ QtObject {
         case "terra":    return dark ? tokens.terraDarkPalette    : tokens.terraLightPalette
         case "celadon":  return dark ? tokens.celadonDarkPalette  : tokens.celadonLightPalette
         case "midnight": return dark ? tokens.midnightDarkPalette : tokens.midnightLightPalette
-        default:         return dark ? tokens.darkPalette         : tokens.lightPalette
+        case "blue":     // 默认主题，落到下面的 default
+        default:         return dark ? tokens.blueDarkPalette     : tokens.blueLightPalette
         }
     }
 
     // 主题对应的侧边栏 logo 文件（相对 qml 目录）
     function logoFor(theme) {
-        switch (theme || "bamboo") {
+        switch (theme || "blue") {
+        case "bamboo":   return "logo.png"
         case "pink":     return "logo_pink.png"
         case "ink":      return "logo_ink.png"
-        case "blue":     return "logo_blue.png"
         case "dusk":     return "logo_dusk.png"
         case "sakura":   return "logo_sakura.png"
         case "camel":    return "logo_camel.png"
@@ -411,7 +414,8 @@ QtObject {
         case "terra":    return "logo_terra.png"
         case "celadon":  return "logo_celadon.png"
         case "midnight": return "logo_midnight.png"
-        default:         return "logo.png"
+        case "blue":     // 默认主题，落到下面的 default
+        default:         return "logo_blue.png"
         }
     }
 

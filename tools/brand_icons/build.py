@@ -82,12 +82,13 @@ THEMES: dict[str, dict[str, str]] = {
         "dark": "#2B2547", "tray_fish": "#EFA75C", "hi": "",
     },
     "sakura": {
+        # 樱序玫粉：与桃夭粉的低饱和藕粉拉开色相，避免两个粉色主题看着重复。
         "suffix": "_sakura",
-        "wave": "#F2BCC3", "fish": "#3F8C79", "eye": "#4C2B33",
-        "open": "#B85A68", "body": "#D2717F", "weave": "#FBF1F2",
-        "rim": "#4C2B33", "shadow": "#F2BCC3",
-        "tile": "#FFF8F8", "tile_border": "#F0DBDA",
-        "dark": "#432228", "tray_fish": "#3F8C79", "hi": "",
+        "wave": "#F0A8C4", "fish": "#F0A96B", "eye": "#5C1E38",
+        "open": "#B3255C", "body": "#D9477A", "weave": "#FFF9FB",
+        "rim": "#5C1E38", "shadow": "#F0A8C4",
+        "tile": "#FFF9FB", "tile_border": "#F0D3E0",
+        "dark": "#2E1424", "tray_fish": "#F0A96B", "hi": "",
     },
     "camel": {
         "suffix": "_camel",

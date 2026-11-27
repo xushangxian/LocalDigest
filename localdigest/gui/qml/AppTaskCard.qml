@@ -102,7 +102,7 @@ Item {
                     Text {
                         anchors.centerIn: parent
                         text: "✓"
-                        color: Theme.onAccent
+                        color: Theme.accentText
                         font.pixelSize: Theme.fontSizeSmall
                         font.weight: Theme.fontWeightSemibold
                         opacity: card.done ? 1 : 0

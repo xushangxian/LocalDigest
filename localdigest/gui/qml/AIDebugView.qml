@@ -704,7 +704,7 @@ Item {
                                         width: parent.width - 20
                                         anchors.centerIn: parent
                                         text: bubble.isPending ? "" : bubbleRow.modelData.text
-                                        color: bubble.isUser ? Theme.onAccent
+                                        color: bubble.isUser ? Theme.accentText
                                              : bubble.isError ? Theme.danger
                                              : Theme.textMain
                                         font.family: Theme.fontFamily

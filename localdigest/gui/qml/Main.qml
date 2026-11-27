@@ -68,8 +68,39 @@ Item {
         }
     }
 
-    // 外观设置 → Theme 单例（属性可写，只能从 QML 侧改）
-    function applyTheme() {
+    // 首帧不播放过渡动画，避免启动时闪一下幕布。
+    property bool themeReady: false
+
+    // 主题切换过渡幕布：先用「新主题底色」遮住旧界面，换色完成后再淡出。
+    // 深色（墨夜）与浅色之间切换时，几十个 Theme 绑定会在同一帧重算，
+    // 直接跳变会有明显卡顿感；用幕布把这一帧藏起来，观感是平滑的渐变。
+    Rectangle {
+        id: themeVeil
+        anchors.fill: panel
+        z: 120
+        color: Theme.panelBg
+        opacity: 0
+        visible: opacity > 0.001
+        enabled: false   // 纯视觉层，不拦截鼠标
+    }
+
+    SequentialAnimation {
+        id: themeTransition
+        NumberAnimation {
+            target: themeVeil; property: "opacity"
+            from: 0; to: 1; duration: 130
+            easing.type: Easing.OutCubic
+        }
+        ScriptAction { script: root.applyThemeNow() }
+        NumberAnimation {
+            target: themeVeil; property: "opacity"
+            from: 1; to: 0; duration: 210
+            easing.type: Easing.InCubic
+        }
+    }
+
+    // 真正把外观值写进 Theme 单例（属性可写，只能从 QML 侧改）
+    function applyThemeNow() {
         if (!root.bridge) return
         // 主题名先写：Theme.palette 是它的依赖属性，brand/accentSoft/surface
         // 等未赋值属性会随主题自动重算。注意下面的 accent/panelBg 赋值会
@@ -82,6 +113,20 @@ Item {
         Theme.accentPressed = Qt.darker(root.bridge.accentColor, 1.25)
         Theme.panelBg = root.bridge.bgColor
         Theme.fontSize = root.bridge.fontSize
+    }
+
+    // 外观设置 → Theme 单例。主题切换走过渡；字号/自定义色等即时变化直接应用。
+    function applyTheme() {
+        if (!root.bridge) return
+        if (!themeReady || Theme.themeName === root.bridge.themeName) {
+            applyThemeNow()
+            themeReady = true
+            return
+        }
+        // 幕布用新主题底色，遮挡住换色那一帧。
+        themeVeil.color = root.bridge.bgColor
+        if (themeTransition.running) themeTransition.stop()
+        themeTransition.restart()
     }
 
     Connections {

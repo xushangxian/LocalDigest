@@ -55,7 +55,7 @@ _THEMES: dict[str, dict[str, str]] = {
                  "logo": "logo_blue.png", "ico": "app_blue.ico", "tray": "tray_blue.png"},
     "dusk":     {"label": "霜霭紫", "accent": "#544B8B", "bg": "#ffffff",
                  "logo": "logo_dusk.png", "ico": "app_dusk.ico", "tray": "tray_dusk.png"},
-    "sakura":   {"label": "樱序粉", "accent": "#B05160", "bg": "#ffffff",
+    "sakura":   {"label": "樱序粉", "accent": "#A81F57", "bg": "#fff9fb",
                  "logo": "logo_sakura.png", "ico": "app_sakura.ico", "tray": "tray_sakura.png"},
     "camel":    {"label": "沙丘棕", "accent": "#8B5E38", "bg": "#ffffff",
                  "logo": "logo_camel.png", "ico": "app_camel.ico", "tray": "tray_camel.png"},
@@ -69,7 +69,7 @@ _THEMES: dict[str, dict[str, str]] = {
                  "logo": "logo_midnight.png", "ico": "app_midnight.ico",
                  "tray": "tray_midnight.png"},
 }
-DEFAULT_THEME = "bamboo"
+DEFAULT_THEME = "blue"
 
 
 # --------------------------------------------------------------------------- 线程
@@ -1287,7 +1287,7 @@ class Backend(QObject):
         self._settings: dict = {}           # 设置页最近一次读取的完整快照
         self._account_info = ""
         self._bg_color = "#ffffff"
-        self._accent = "#2F6F63"
+        self._accent = "#3A5D88"
         self._theme = DEFAULT_THEME
         self._font_size = 12
         self._opacity = 0.97
@@ -2026,7 +2026,7 @@ class Backend(QObject):
 
     @Slot(str, result=bool)
     def applyTheme(self, theme: str) -> bool:  # noqa: N802
-        """切换品牌主题：即时生效 + 落盘。unknown key 回退暖竹青。"""
+        """切换品牌主题：即时生效 + 落盘。unknown key 回退晴湖蓝（默认主题）。"""
         key = theme if theme in _THEMES else DEFAULT_THEME
         meta = _THEMES[key]
         self._theme = key
