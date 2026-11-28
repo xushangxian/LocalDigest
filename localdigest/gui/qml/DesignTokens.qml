@@ -368,11 +368,12 @@ QtObject {
     })
 
     // 11 套主题的展示名 + 品牌主色（设置页色块用）
+    // 默认主题晴湖蓝放在首位，与 qml_bridge._THEMES / settings.THEME_KEYS 顺序一致。
     readonly property var themes: [
+        { key: "blue",     label: "晴湖蓝", color: "#6E9FD6" },
         { key: "bamboo",   label: "暖竹青", color: "#4C9A8A" },
         { key: "pink",     label: "桃夭粉", color: "#E98BA4" },
         { key: "ink",      label: "黑白墨", color: "#3D3A35" },
-        { key: "blue",     label: "晴湖蓝", color: "#6E9FD6" },
         { key: "dusk",     label: "霜霭紫", color: "#6B62A6" },
         { key: "sakura",   label: "樱序粉", color: "#D9477A" },
         { key: "camel",    label: "沙丘棕", color: "#A9764B" },

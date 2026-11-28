@@ -48,6 +48,18 @@ def _make_tray(win, facade, app, icon) -> QSystemTrayIcon:
 
 
 def main() -> int:
+    # Windows 任务栏按 AppUserModelID 分组：源码用 python.exe 启动时若不显式
+    # 声明，任务栏会显示 python 图标而不是窗口的品牌图标。必须在 QApplication
+    # 创建前调用（Qt 文档要求），否则设置无效。
+    if sys.platform == "win32":
+        try:
+            import ctypes
+
+            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(
+                "LocalDigest.App.1")
+        except Exception:  # noqa: BLE001 —— 非 Windows / 老系统忽略
+            pass
+
     # 必须在 QApplication 创建前选定控件风格，否则自定义 background 会被原生
     # 风格拒绝（E1）。位置错了这条修法完全无效，勿移动。
     from localdigest.gui.qml_window import apply_quick_style
@@ -55,6 +67,8 @@ def main() -> int:
     apply_quick_style()
 
     app = QApplication.instance() or QApplication(sys.argv)
+    # 应用级图标：与 AppUserModelID 一起确保任务栏显示品牌图标而非 python.exe
+    app.setWindowIcon(_icon_from("app_blue.ico"))
     app.setQuitOnLastWindowClosed(False)
 
     # 单实例：托盘程序重复启动会让两个进程同时扫描、重复建待办
@@ -132,7 +146,7 @@ def _tray_icon(file_name: str | None = None):
     if not icon.isNull():
         return icon
     pm = QPixmap(64, 64)
-    pm.fill(QColor("#4C9A8A"))
+    pm.fill(QColor("#3A5D88"))  # 晴湖蓝（默认主题）
     p = QPainter(pm)
     p.setRenderHint(QPainter.Antialiasing)
     p.setBrush(QColor("white"))
@@ -148,7 +162,7 @@ def _legacy_icon():
     if not icon.isNull():
         return icon
     pm = QPixmap(64, 64)
-    pm.fill(QColor("#4C9A8A"))
+    pm.fill(QColor("#3A5D88"))  # 晴湖蓝（默认主题）
     p = QPainter(pm)
     p.setRenderHint(QPainter.Antialiasing)
     p.setBrush(QColor("white"))

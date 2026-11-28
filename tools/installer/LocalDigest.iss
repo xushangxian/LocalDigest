@@ -25,7 +25,7 @@ DefaultGroupName={#MyAppName}
 OutputDir=..\..\dist\installer
 OutputBaseFilename=LocalDigest_v{#MyAppVersion}_Setup
 ; 安装包自身图标（指向源码树的图标资源）
-SetupIconFile=..\..\localdigest\gui\qml\app.ico
+SetupIconFile=..\..\localdigest\gui\qml\app_blue.ico
 ; 微信取钥需管理员，与 LocalDigest.spec 的 uac_admin=True 一致
 PrivilegesRequired=admin
 ArchitecturesAllowed=x64compatible

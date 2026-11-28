@@ -196,3 +196,10 @@ def clear_label_cache() -> None:
     from localdigest import accounts
 
     accounts._label_cache.clear()
+    # 会话列表也随解密结果变化，必须让监听页下次枚举重新读库
+    try:
+        from localdigest.peers_service import invalidate_peers_cache
+
+        invalidate_peers_cache()
+    except Exception:  # noqa: BLE001 —— 缓存模块不可用时不影响解密主流程
+        pass

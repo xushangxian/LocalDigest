@@ -45,14 +45,15 @@ QML_IMPORT_MAJOR_VERSION = 1
 # 断开 palette 绑定，所以切主题时必须连同这两个值一起重算并重新赋值。
 # dark=True 的主题（墨夜）走深色色板，Main.qml 会同步设置 Theme.isDark。
 _THEMES: dict[str, dict[str, str]] = {
+    # 默认主题晴湖蓝放在首位：themeList() 按此顺序生成设置页卡片。
+    "blue":     {"label": "晴湖蓝", "accent": "#3A5D88", "bg": "#ffffff",
+                 "logo": "logo_blue.png", "ico": "app_blue.ico", "tray": "tray_blue.png"},
     "bamboo":   {"label": "暖竹青", "accent": "#2F6F63", "bg": "#ffffff",
                  "logo": "logo.png", "ico": "app.ico", "tray": "tray.png"},
     "pink":     {"label": "桃夭粉", "accent": "#A34C66", "bg": "#ffffff",
                  "logo": "logo_pink.png", "ico": "app_pink.ico", "tray": "tray_pink.png"},
     "ink":      {"label": "黑白墨", "accent": "#1C1A17", "bg": "#ffffff",
                  "logo": "logo_ink.png", "ico": "app_ink.ico", "tray": "tray_ink.png"},
-    "blue":     {"label": "晴湖蓝", "accent": "#3A5D88", "bg": "#ffffff",
-                 "logo": "logo_blue.png", "ico": "app_blue.ico", "tray": "tray_blue.png"},
     "dusk":     {"label": "霜霭紫", "accent": "#544B8B", "bg": "#ffffff",
                  "logo": "logo_dusk.png", "ico": "app_dusk.ico", "tray": "tray_dusk.png"},
     "sakura":   {"label": "樱序粉", "accent": "#A81F57", "bg": "#fff9fb",
@@ -1261,6 +1262,7 @@ class Backend(QObject):
         self._calendar_day_model = TodosModel(self)
         self._approvals = ApprovalsModel(self)
         self._peers = PeersModel(self)
+        self._peers_sig = None  # refreshPeers 内容签名：未变则跳过模型重建
         self._runlog = RunlogModel(self)
         # 默认「全部」：筛选栏里必须有一个被选中的项，否则启动时五个按钮
         # 全是未选中态，用户会以为按钮失效。已完成任务由分组排到最后。
@@ -2805,7 +2807,20 @@ class Backend(QObject):
             identities = self._facade.peer_identities() or {}
         except (AttributeError, Exception):  # 兼容未提供该接口的 fake facade
             identities = {}
-        self._peers.set_peers(peers, self._facade.monitor_peers(), ranges, identities)
+        monitored = self._facade.monitor_peers()
+        # 内容签名去重：切页/重复刷新时若会话与配置都没变，跳过 set_peers。
+        # beginResetModel 会重建全部 ListView 委托，是切页卡顿的另一半来源。
+        sig = json.dumps({
+            "peers": [[p.get("peer"), p.get("name"), p.get("kind"),
+                       p.get("source")] for p in peers],
+            "monitored": sorted(str(x) for x in (monitored or ())),
+            "ranges": ranges,
+            "identities": identities,
+        }, sort_keys=True, default=str, ensure_ascii=False)
+        if sig == self._peers_sig:
+            return
+        self._peers_sig = sig
+        self._peers.set_peers(peers, monitored, ranges, identities)
         self.peersChanged.emit()
 
     @Slot(int)

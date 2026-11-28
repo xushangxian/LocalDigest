@@ -312,16 +312,16 @@ def get_always_on_top() -> bool:
 #: 11 套品牌主题：前四套为原有主题，后七套取自综合.html 的主题色库 v1.1。
 #: 非法/旧值一律回退晴湖蓝（默认主题），避免 QML 拿不到配色。
 THEME_KEYS = (
-    "bamboo", "pink", "ink", "blue",
+    "blue", "bamboo", "pink", "ink",
     "dusk", "sakura", "camel", "tide", "terra", "celadon", "midnight",
 )
 DEFAULT_THEME = "blue"
 #: 每套主题的招牌色，供设置页色块展示；与 DesignTokens.qml.themes 保持一致。
 THEME_COLORS = {
+    "blue": "#6E9FD6",
     "bamboo": "#4C9A8A",
     "pink": "#E98BA4",
     "ink": "#3D3A35",
-    "blue": "#6E9FD6",
     "dusk": "#6B62A6",
     "sakura": "#D9477A",
     "camel": "#A9764B",
