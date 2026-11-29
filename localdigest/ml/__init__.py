@@ -9,6 +9,8 @@ from .classifier import (  # noqa: F401
     classify_window,
     is_available,
     load_model,
+    model_meta,
+    model_source,
     reload_model,
     reset_for_test,
 )

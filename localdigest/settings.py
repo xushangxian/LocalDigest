@@ -115,6 +115,10 @@ def get_media_config() -> dict:
         # 默认开：否则这类消息会永远停在 pending、审批页整条通知丢失。
         # 设 false 保持严格重试（等用户在 QQ 里重新打开图片后再识别）。
         "miss_fallback": bool(env.get("miss_fallback", True)),
+        # 钉钉解密后立刻 OCR 全部缓存图片（预抓名单/表格）是重活：会加载
+        # RapidOCR/ONNXRuntime 线程池，实测启动后多烧约 190 秒 CPU、多占 100MB。
+        # 默认关：真正有钉钉内嵌图消息需要富化时再按需 OCR，后台保持休眠。
+        "dt_snapshot_on_refresh": bool(env.get("dt_snapshot_on_refresh", False)),
     }
 
 

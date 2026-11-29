@@ -153,15 +153,22 @@ Item {
         onActivated: root.focusCurrentSearch()
     }
 
+    // 页面改为 Loader 懒加载：itemAt 拿到的是 Loader，真正页面在 .item。
+    function pageItem(index) {
+        var loader = pageStack.itemAt(index)
+        return loader && loader.item ? loader.item : null
+    }
+
     function requestNewTask() {
         root.selectPage(0)
         Qt.callLater(function () {
-            if (todosView) todosView.openNewTask()
+            var page = root.pageItem(0)
+            if (page && typeof page.openNewTask === "function") page.openNewTask()
         })
     }
 
     function focusCurrentSearch() {
-        var page = pageStack.itemAt(pageStack.currentIndex)
+        var page = root.pageItem(pageStack.currentIndex)
         if (page && typeof page.focusSearch === "function") page.focusSearch()
     }
 
@@ -391,11 +398,38 @@ Item {
                             easing.type: Easing.OutCubic
                         }
 
-                        TodosView { id: todosView; bridge: root.bridge }
+                        // 后台常驻降载：只实例化当前页，其余页在切到时才创建。
+                        // StackLayout 仍保留 6 个 item，外部按 count/currentIndex 探测不变。
+                        Loader { active: root.currentPage === 0; sourceComponent: todosComponent }
+                        Loader { active: root.currentPage === 1; sourceComponent: calendarComponent }
+                        Loader { active: root.currentPage === 2; sourceComponent: approvalComponent }
+                        Loader { active: root.currentPage === 3; sourceComponent: aiComponent }
+                        Loader { active: root.currentPage === 4; sourceComponent: runlogComponent }
+                        Loader { active: root.currentPage === 5; sourceComponent: settingsComponent }
+                    }
+
+                    Component {
+                        id: todosComponent
+                        TodosView { bridge: root.bridge }
+                    }
+                    Component {
+                        id: calendarComponent
                         CalendarView { bridge: root.bridge }
+                    }
+                    Component {
+                        id: approvalComponent
                         ApprovalView { bridge: root.bridge }
+                    }
+                    Component {
+                        id: aiComponent
                         AIDebugView { bridge: root.bridge }
+                    }
+                    Component {
+                        id: runlogComponent
                         RunlogView { bridge: root.bridge }
+                    }
+                    Component {
+                        id: settingsComponent
                         SettingsView { bridge: root.bridge }
                     }
                 }

@@ -29,6 +29,9 @@ from typing import Any
 # 权重目录优先级：显式环境变量 > 项目根 models/。打包后 spec 会把 models/ 嵌入到
 # 应用目录，__file__ 的父链仍指向 _internal/localdigest/ml，故用 cwd 与 exe 目录兜底。
 _MODEL_FILENAME = "notice_classifier.joblib"
+# 轻量权重优先：纯标准库推理，不加载 sklearn/numpy/scipy，主进程常驻省约 130MB。
+# 缺失/损坏时自动回退到上面的 joblib 原权重，行为保持兼容。
+_PURE_FILENAME = "notice_classifier.pure.json"
 _META_FILENAME = "notice_classifier.meta.json"
 
 _lock = threading.RLock()
@@ -36,6 +39,7 @@ _model: Any = None
 _meta: dict = {}
 _load_attempted: bool = False
 _load_error: str = ""
+_model_source: str = ""   # "pure" / "sklearn" / ""
 
 
 @dataclass
@@ -80,17 +84,22 @@ def _locate(filename: str) -> Path | None:
 
 def reset_for_test() -> None:
     """清空缓存（单测用：注入临时权重后重新加载）。"""
-    global _model, _meta, _load_attempted, _load_error
+    global _model, _meta, _load_attempted, _load_error, _model_source
     with _lock:
         _model = None
         _meta = {}
         _load_attempted = False
         _load_error = ""
+        _model_source = ""
 
 
 def load_model(force: bool = False) -> Any:
-    """懒加载权重，返回 pipeline 或 None。线程安全，失败只记录一次错误。"""
-    global _model, _meta, _load_attempted, _load_error
+    """懒加载权重，返回可 predict_proba 的对象或 None。
+
+    优先走纯标准库轻量权重（不 import sklearn/numpy/scipy，省约 130MB 常驻）；
+    缺失/损坏才回退 joblib 原权重。线程安全，失败只记录一次错误。
+    """
+    global _model, _meta, _load_attempted, _load_error, _model_source
     with _lock:
         if _load_attempted and not force:
             return _model
@@ -98,28 +107,55 @@ def load_model(force: bool = False) -> Any:
         _model = None
         _meta = {}
         _load_error = ""
-        path = _locate(_MODEL_FILENAME)
-        if path is None:
-            _load_error = "权重文件缺失"
-            return None
-        try:
-            import joblib  # type: ignore[import-untyped]
-            obj = joblib.load(path)
-            #  duck typing：必须是可 predict_proba 的 pipeline
-            if not hasattr(obj, "predict_proba"):
-                raise TypeError("权重对象不支持 predict_proba")
-            _model = obj
-            meta_path = _locate(_META_FILENAME)
-            if meta_path is not None:
-                try:
-                    _meta = json.loads(meta_path.read_text(encoding="utf-8"))
-                except Exception:
-                    _meta = {}
-        except Exception as e:  # noqa: BLE001 —— 任何异常都降级
-            _model = None
-            _meta = {}
-            _load_error = f"{type(e).__name__}: {e}"
+        _model_source = ""
+
+        pure_path = _locate(_PURE_FILENAME)
+        if pure_path is not None:
+            try:
+                from localdigest.ml import pure_model
+                obj = pure_model.load(pure_path)
+                if hasattr(obj, "predict_proba"):
+                    _model = obj
+                    _model_source = "pure"
+                    # 导出脚本把阈值/指标一起塞进 JSON；没有则回读独立 meta
+                    embedded = getattr(pure_model, "_last_meta", None)
+                    _meta = embedded or {}
+            except Exception as e:  # noqa: BLE001 —— 轻量权重坏了就走原权重
+                _load_error = f"轻量权重不可用：{type(e).__name__}: {e}"
+
+        if _model is None:
+            path = _locate(_MODEL_FILENAME)
+            if path is None:
+                _load_error = _load_error or "权重文件缺失"
+                return None
+            try:
+                import joblib  # type: ignore[import-untyped]
+                obj = joblib.load(path)
+                # duck typing：必须是可 predict_proba 的 pipeline
+                if not hasattr(obj, "predict_proba"):
+                    raise TypeError("权重对象不支持 predict_proba")
+                _model = obj
+                _model_source = "sklearn"
+            except Exception as e:  # noqa: BLE001 —— 任何异常都降级
+                _model = None
+                _meta = {}
+                _model_source = ""
+                _load_error = f"{type(e).__name__}: {e}"
+                return None
+
+        meta_path = _locate(_META_FILENAME)
+        if meta_path is not None and not _meta:
+            try:
+                _meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            except Exception:
+                _meta = {}
         return _model
+
+
+def model_source() -> str:
+    """当前生效的权重来源："pure" / "sklearn" / ""（未加载）。"""
+    load_model()
+    return _model_source
 
 
 def is_available() -> bool:

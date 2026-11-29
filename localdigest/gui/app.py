@@ -9,8 +9,16 @@ shiboken 的 import hook 在 pydantic 内部触发，导致 "partially initializ
 
 from __future__ import annotations
 
+import os
 import sys
 import threading
+
+# 后台常驻降载：即使将来回退到 sklearn/joblib 权重，也不让 OpenBLAS/OMP
+# 按 CPU 核数起一堆空转线程（实测会多出 5 个线程、烧掉上百秒 CPU）。
+# 必须在任何可能的 numpy 导入之前设置；用户显式配置过的值保持不动。
+for _thread_env in ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS",
+                    "NUMEXPR_NUM_THREADS", "VECLIB_MAXIMUM_THREADS"):
+    os.environ.setdefault(_thread_env, "1")
 
 import localdigest.web.calendar_only  # noqa: F401  预热 FastAPI/pydantic
 import uvicorn

@@ -219,6 +219,15 @@ class QmlWindow(QQuickView):
         root = self.rootObject()
         if root is not None:
             root.setProperty("maximized", is_max)
+        # 窗口不可见（最小化/托盘）时停掉只服务于界面的状态轮询；
+        # 托盘提醒的定时器在 DesktopNotifier 里，不受影响，后台仍能通知。
+        timer = getattr(self, "_status_timer", None)
+        if timer is not None:
+            if self.isVisible() and self.visibility() != QWindow.Minimized:
+                if not timer.isActive():
+                    timer.start(5000)
+            else:
+                timer.stop()
         self.maximizedChanged.emit(is_max)
 
     def is_maximized(self) -> bool:

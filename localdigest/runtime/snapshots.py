@@ -9,7 +9,7 @@ import os
 import time
 from pathlib import Path
 
-from localdigest import runlog
+from localdigest import runlog, settings
 from localdigest.config import config
 
 # Windows 上 os.replace 偶发 WinError 5/32（杀软扫描、别的句柄短暂打开目标），
@@ -506,17 +506,22 @@ def refresh_dingtalk_snapshot(*, allow_key_capture: bool = True) -> dict:
         runlog.warn("钉钉解密 integrity_check 未通过，数据可能部分可读")
     else:
         runlog.log(f"钉钉解密完成 → {dst}")
-        # 名单/表格类富文本内嵌图不在 im_image_info、且钉钉缓存清理激进；
-        # 趁解密刚完成、缓存还在，立刻 OCR + 落盘快照到项目自己的目录。
-        try:
-            from localdigest.media.dt_media_snapshot import capture_from_cache
-            meta = dtkey.read_meta(dst)
-            snap_base = meta.get("base_dir") or (src.parent.parent if src else "")
-            if snap_base:
-                cap = capture_from_cache(snap_base, on_log=runlog.log)
-                out["media_snapshot"] = cap
-                if cap.get("captured"):
-                    runlog.log(f"钉钉图片快照：新增 {cap['captured']} 张（含名单/表格）")
-        except Exception as e:  # noqa: BLE001 —— 快照失败不影响解密主流程
-            runlog.warn(f"钉钉图片快照跳过：{type(e).__name__}: {e}")
+        # 名单/表格类富文本内嵌图不在 im_image_info、且钉钉缓存清理激进。
+        # 预抓（解密后立刻 OCR 全部缓存）默认关闭：它会在后台加载 RapidOCR/
+        # ONNXRuntime 线程池，实测让首轮多烧约 190 秒 CPU、多占 100MB。
+        # 真正有内嵌图消息需要富化时，enrich 会按需查快照/即时 OCR。
+        if settings.get_media_config().get("dt_snapshot_on_refresh"):
+            try:
+                from localdigest.media.dt_media_snapshot import capture_from_cache
+                meta = dtkey.read_meta(dst)
+                snap_base = meta.get("base_dir") or (src.parent.parent if src else "")
+                if snap_base:
+                    cap = capture_from_cache(snap_base, on_log=runlog.log)
+                    out["media_snapshot"] = cap
+                    if cap.get("captured"):
+                        runlog.log(f"钉钉图片快照：新增 {cap['captured']} 张（含名单/表格）")
+            except Exception as e:  # noqa: BLE001 —— 快照失败不影响解密主流程
+                runlog.warn(f"钉钉图片快照跳过：{type(e).__name__}: {e}")
+        else:
+            out["media_snapshot"] = {"skipped": True, "reason": "on_demand"}
     return out
