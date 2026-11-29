@@ -323,18 +323,9 @@ Item {
             verticalAlignment: Text.AlignVCenter
         }
 
-        AppButton {
-            objectName: "saveSharedSettingsButton"
-            text: "保存全部设置"
-            variant: "primary"
-            // AI 配置 / 推送渠道 / 扫描提醒三组共用的「一键全存」快捷入口。
-            // 这三页内部也各有自己的保存按钮；账号/路径/监听/外观是即时生效、
-            // 不走这里。保留本按钮只是省去用户来回切页逐页保存。
-            ToolTip.text: "一键保存 AI 配置、推送渠道、扫描与提醒三组（这三页也有各自的保存按钮）"
-            ToolTip.visible: tipHover.hovered
-            HoverHandler { id: tipHover }
-            onClicked: root.saveSharedSettings()
-        }
+        // 页头「保存全部设置」按钮已按用户要求移除：
+        // AI 配置 / 推送渠道 / 扫描提醒三组现在各有本页保存按钮，
+        // 账号/路径/监听/外观本就是即时生效，无需全局保存入口。
     }
 
     // 二级导航容器：左侧分组列表 + 右侧对应页面
