@@ -23,6 +23,12 @@ Item {
     property bool analyzeBusy: false
     property bool analyzeError: false
 
+    // 附件阅读（拖放 / 选择）
+    property string attachmentPath: ""
+    property string attachmentName: ""
+    property bool attachmentBusy: false
+    property bool attachmentHot: false
+
     // 提示词
     property string promptText: ""
     property string promptStatus: ""
@@ -94,6 +100,15 @@ Item {
         root.messages = []
     }
 
+    // 拖入或选中的附件 → 后台抽取原文（不调 LLM），结果追加到通知框。
+    function readAttachment(source) {
+        if (!root.bridge || !source) return
+        root.attachmentPath = String(source)
+        root.attachmentBusy = true
+        root.analyzeError = false
+        root.bridge.readAttachment(root.attachmentPath, false)
+    }
+
     // 展开提示词后内容会向下长；自动滚到底部，避免编辑器藏在视口外。
     function togglePrompt() {
         root.promptExpanded = !root.promptExpanded
@@ -141,6 +156,21 @@ Item {
             root.analyzeBusy = false
             root.analyzeError = true
             root.analyzeStatus = msg
+        }
+        function onAttachmentReady(name, text) {
+            root.attachmentBusy = false
+            root.attachmentName = name
+            if (text !== "") {
+                root.contentText = root.contentText === "" ? text
+                                                           : root.contentText + "\n\n" + text
+            }
+            root.analyzeError = false
+            root.analyzeStatus = "已读取附件「" + name + "」（" + text.length + " 字），已追加到通知原文"
+        }
+        function onAttachmentFailed(msg) {
+            root.attachmentBusy = false
+            root.analyzeError = true
+            root.analyzeStatus = "附件读取失败：" + msg
         }
         function onAiChatFinished(text) { root.finishLastBubble(text) }
         function onAiModelChanged() {
@@ -468,6 +498,76 @@ Item {
                         placeholderText: "粘贴通知原文…"
                         text: root.contentText
                         onTextChanged: root.contentText = text
+                    }
+
+                    // 附件阅读：拖入 PDF / Word / Excel / 文本，抽取内容追加到通知框。
+                    // 全部本地解析，不走网络；「AI 摘要」才调用本地模型。
+                    Rectangle {
+                        id: attachBar
+                        objectName: "aiAttachmentBar"
+                        Layout.fillWidth: true
+                        Layout.preferredHeight: 38
+                        radius: Theme.radiusControl
+                        color: Theme.surface
+                        border.width: 1
+                        border.color: root.attachmentHot ? Theme.accent : Theme.border
+
+                        DropArea {
+                            anchors.fill: parent
+                            onEntered: if (drag.hasUrls) root.attachmentHot = true
+                            onExited: root.attachmentHot = false
+                            onDropped: {
+                                root.attachmentHot = false
+                                if (drag.urls.length > 0) root.readAttachment(String(drag.urls[0]))
+                            }
+                        }
+
+                        RowLayout {
+                            anchors.fill: parent
+                            anchors.leftMargin: 10
+                            anchors.rightMargin: 8
+                            spacing: Theme.spacingSm
+
+                            Text {
+                                text: "附件"
+                                color: Theme.accent
+                                font.family: Theme.fontFamily
+                                font.pixelSize: Theme.fontSizeCaption
+                                font.weight: Theme.fontWeightSemibold
+                            }
+                            Text {
+                                Layout.fillWidth: true
+                                Layout.minimumWidth: 0
+                                text: root.attachmentBusy ? "正在读取附件…"
+                                      : root.attachmentName !== "" ? ("已选：" + root.attachmentName)
+                                      : "拖入 PDF / Word / Excel / 文本，或点「选择附件」"
+                                color: root.attachmentName !== "" ? Theme.textMain : Theme.faint
+                                font.family: Theme.fontFamily
+                                font.pixelSize: Theme.fontSizeCaption
+                                elide: Text.ElideRight
+                            }
+                            AppButton {
+                                text: "选择附件"
+                                variant: "ghost"
+                                compact: true
+                                enabled: !root.attachmentBusy && !root.busy
+                                onClicked: {
+                                    if (!root.bridge) return
+                                    var p = root.bridge.chooseAttachment()
+                                    if (p !== "") root.readAttachment(p)
+                                }
+                            }
+                            AppButton {
+                                text: "AI 摘要"
+                                variant: "ghost"
+                                compact: true
+                                enabled: root.attachmentPath !== "" && !root.attachmentBusy && !root.busy
+                                onClicked: if (root.bridge) {
+                                    root.attachmentBusy = true
+                                    root.bridge.readAttachment(root.attachmentPath, true)
+                                }
+                            }
+                        }
                     }
 
                     RowLayout {

@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import json
 import re
+from pathlib import Path
 from typing import Callable
 
 from PySide6.QtCore import (
@@ -1240,6 +1241,8 @@ class Backend(QObject):
     aiModelChanged = Signal()
     aiAnalyzeFinished = Signal(str)
     aiAnalyzeFailed = Signal(str)
+    attachmentReady = Signal(str, str)      # 附件解析完成：(文件名, 文本)
+    attachmentFailed = Signal(str)          # 附件解析失败：错误信息
     aiChatFinished = Signal(str)
     analysisChanged = Signal()          # 分析结果条数变了（送审按钮的可用状态依赖它）
     aiUsageChanged = Signal()           # 最近一次调用的 token 用量变了
@@ -1298,6 +1301,34 @@ class Backend(QObject):
         self._runlog_seq = 0
         self._runlog_primed = False
         self._pool = QThreadPool(self)
+        # 启动时就把持久化的主题同步进来：Main.qml 的 Component.onCompleted
+        # 会立即读 themeName/accentColor 应用外观。此前这里写死 DEFAULT_THEME，
+        # 导致重启先闪蓝、直到用户点开设置页触发 loadSettings() 才切成粉色。
+        self._restore_theme_from_settings()
+
+    def _restore_theme_from_settings(self) -> None:
+        """从持久化 appearance 回填主题三元组（构造时调用一次）。
+
+        与 loadSettings() 用同一份白名单 + 同一套「主题色优先于自定义色」规则，
+        但只读 appearance 一个分组、不 emit 信号（此时 QML 尚未建立连接）。
+        任何读取异常都退回默认蓝，绝不让主题读取挡住窗口创建。
+        """
+        try:
+            app = dict(getattr(self._facade, "appearance", lambda: {})() or {})
+        except Exception:  # noqa: BLE001
+            app = {}
+        key = app.get("theme")
+        if key not in _THEMES:
+            key = DEFAULT_THEME
+        meta = _THEMES[key]
+        self._theme = key
+        self._accent = meta["accent"]
+        self._bg_color = meta["bg"]
+        try:
+            self._font_size = int(app.get("font_size") or self._font_size)
+            self._opacity = float(app.get("opacity") or self._opacity)
+        except (TypeError, ValueError):
+            pass
 
     # ---------------------------------------------------------- 暴露给 QML
     @Property(TodosModel, constant=True)
@@ -2122,6 +2153,51 @@ class Backend(QObject):
                                                 (start or "").strip())
         return path.replace("/", "\\") if path else ""
 
+    @Slot(result=str)
+    def chooseAttachment(self) -> str:  # noqa: N802
+        """AI 调试页：选一个附件文件（拖放之外的入口）。"""
+        from PySide6.QtWidgets import QFileDialog
+
+        path, _ = QFileDialog.getOpenFileName(
+            None, "选择附件", "",
+            "支持格式 (*.pdf *.docx *.xlsx *.xlsm *.txt *.md *.csv *.log);;所有文件 (*.*)")
+        return str(path or "").replace("/", "\\")
+
+    @Slot(str, bool)
+    def readAttachment(self, url_or_path: str, summarize: bool) -> None:  # noqa: N802
+        """AI 调试页：解析附件。summarize=False 抽原文，True 走本地 LLM 摘要。
+
+        解析在线程池执行，完成/失败通过 attachmentReady / attachmentFailed
+        回传，避免大 PDF 阻塞 UI。原文不出本机。
+        """
+        raw = str(url_or_path or "").strip()
+        if not raw:
+            self.attachmentFailed.emit("附件路径为空")
+            return
+        path = raw
+        if raw.lower().startswith("file:"):
+            try:
+                from PySide6.QtCore import QUrl
+                path = QUrl(raw).toLocalFile()
+            except Exception:  # noqa: BLE001
+                path = raw
+        name = Path(path).name or "附件"
+
+        from localdigest.media import attachment as att
+
+        def work() -> str:
+            if summarize:
+                return att.file_to_summary(path)
+            return att.extract_text(path)
+
+        def done(text: object) -> None:
+            self.attachmentReady.emit(name, str(text or ""))
+
+        def fail(exc: str) -> None:
+            self.attachmentFailed.emit(f"{name}：{exc}")
+
+        self.run_task(work, on_done=done, on_fail=fail)
+
     @Slot(result="QVariantList")
     def accountOptions(self) -> list:  # noqa: N802
         """设置页三个平台账号下拉的选项（QQ / 微信 / 钉钉）。"""
@@ -2212,6 +2288,17 @@ class Backend(QObject):
         self._facade.update_settings({"media": {"ocr_enabled": bool(on)}})
         self._settings.setdefault("media", {})["ocr_enabled"] = bool(on)
         self.settingsSaved.emit(True, "图片 OCR 已" + ("开启" if on else "关闭"))
+
+    @Slot(bool)
+    def setWechatMedia(self, on: bool) -> None:  # noqa: N802
+        """微信图片扫描 + 按需解密 OCR 开关；立即落盘，下一轮采集生效。
+
+        微信 4.x 图片是加密 .dat，默认关闭避免后台开销；开启后只在扫描到
+        新图片消息时按 md5 解密单张并复用已有 OCR，不预抓、不常驻新模型。
+        """
+        self._facade.update_settings({"media": {"wechat_media_enabled": bool(on)}})
+        self._settings.setdefault("media", {})["wechat_media_enabled"] = bool(on)
+        self.settingsSaved.emit(True, "微信图片识别已" + ("开启" if on else "关闭"))
 
     @Slot(bool)
     def setMediaAsr(self, on: bool) -> None:  # noqa: N802

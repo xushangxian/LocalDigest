@@ -145,8 +145,22 @@ def _bridge(theme: str = "bamboo") -> Backend:
     return Backend(_FakeFacade(theme))  # type: ignore[arg-type]
 
 
+def test_backend_restores_theme_on_construction() -> None:
+    """回归：构造时即回填持久化主题，不再先闪蓝、点设置页才切回。
+
+    用户实测：设成粉色后重启第一步仍是默认蓝，点开设置页才变粉。根因是
+    __init__ 写死 DEFAULT_THEME，只有 loadSettings() 才读真实主题。
+    """
+    b = _bridge("pink")
+    assert b.themeName == "pink"
+    assert b.logoSource == "logo_pink.png"
+    assert b.accentColor == "#A34C66"
+    # 未知主题回退默认蓝
+    assert _bridge("not_a_theme").themeName == "blue"
+
+
 def test_backend_applies_and_persists_theme() -> None:
-    b = _bridge()
+    b = _bridge("blue")
     assert b.themeName == "blue"
     assert b.logoSource == "logo_blue.png"
     assert b.applyTheme("pink") is True
@@ -160,14 +174,14 @@ def test_backend_applies_and_persists_theme() -> None:
 
 
 def test_backend_rejects_unknown_theme() -> None:
-    b = _bridge()
+    b = _bridge("blue")
     b.applyTheme("evil")
     assert b.themeName == "blue"
 
 
 def test_theme_cycles_back_to_default() -> None:
     """切一圈再回 bamboo，所有图标文件名回到无后缀版本。"""
-    b = _bridge()
+    b = _bridge("blue")
     for name in ALL_THEMES:
         assert b.applyTheme(name) is True
     b.applyTheme("bamboo")
@@ -180,7 +194,7 @@ def test_theme_cycles_back_to_default() -> None:
 
 def test_midnight_is_dark_theme() -> None:
     """墨夜走深色色板，其余主题保持浅色。"""
-    b = _bridge()
+    b = _bridge("blue")
     assert b.isDarkTheme is False
     b.applyTheme("midnight")
     assert b.isDarkTheme is True

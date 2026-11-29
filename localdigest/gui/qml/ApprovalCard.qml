@@ -181,7 +181,7 @@ Item {
             width: parent.width
             // 列表卡片默认 2 行；长通知点一下展开全文，避免「原文显示不全」。
             text: (card.sender ? card.sender + "：" : "") + card.content
-                  + (card.expanded || card.content.length <= 60 ? "" : "  …（点击展开）")
+                  + (card.content.length <= 60 ? "" : card.expanded ? "  （点击收起）" : "  …（点击展开）")
             color: Theme.muted
             font.family: Theme.fontFamily
             font.pixelSize: Theme.fontSizeAux
@@ -192,9 +192,9 @@ Item {
             textFormat: Text.PlainText
             MouseArea {
                 anchors.fill: parent
-                enabled: !card.expanded && card.content.length > 60
-                cursorShape: enabled ? Qt.PointingHandCursor : Qt.ArrowCursor
-                onClicked: { card.expanded = true; mouse.accepted = true }
+                enabled: card.content.length > 60
+                cursorShape: Qt.PointingHandCursor
+                onClicked: { card.expanded = !card.expanded; mouse.accepted = true }
             }
         }
 

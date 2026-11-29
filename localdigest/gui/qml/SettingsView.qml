@@ -38,6 +38,7 @@ Item {
     property bool mediaAsr: false
     property string asrModelSize: "small"
     property bool mediaAttachment: false
+    property bool mediaWechat: false
     property var mediaAvailability: ({})
     property string wxpusher: ""
     property string serverchan: ""
@@ -125,6 +126,7 @@ Item {
         mediaAsr = md.asr_enabled === true
         asrModelSize = md.asr_model_size || "small"
         mediaAttachment = md.attachment_enabled === true
+        mediaWechat = md.wechat_media_enabled === true
         mediaAvailability = s.media_availability || ({})
         var pu = s.push || {}
         wxpusher = pu.wxpusher_token || ""
@@ -1088,6 +1090,14 @@ Item {
                     onToggled: {
                         root.mediaOcr = checked
                         if (root.bridge) root.bridge.setMediaOcr(checked)
+                    }
+                }
+                AppCheckbox {
+                    text: "微信图片识别（解密 4.x 加密图片后 OCR；按需单张、不预抓，默认关）"
+                    checked: root.mediaWechat
+                    onToggled: {
+                        root.mediaWechat = checked
+                        if (root.bridge) root.bridge.setWechatMedia(checked)
                     }
                 }
                 AppCheckbox {
