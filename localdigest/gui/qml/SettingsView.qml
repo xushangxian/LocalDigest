@@ -12,6 +12,7 @@ Item {
     property var snapshot: ({})
     property string accountInfoText: ""
     property string pathStatus: ""
+    property bool sourcePathsBusy: false
     property string llmTestText: ""
     property string decryptProgressText: ""
     property string startTimeText: ""
@@ -292,6 +293,15 @@ Item {
                                         + (errs.length ? ("错误：" + errs.join("；")) : "完成") + "\n"
             decryptView.scrollToEnd()
             root.loadAccounts()
+        }
+        function onSourcePathsStarted(summary) {
+            root.sourcePathsBusy = true
+            root.pathStatus = summary
+        }
+        function onSourcePathsFinished(ok, summary) {
+            root.sourcePathsBusy = false
+            root.pathStatus = summary
+            root.showFeedback(summary, ok)
         }
         function onToast(msg) { feedback.text = msg }
     }
@@ -664,10 +674,14 @@ Item {
                 RowLayout {
                     Layout.fillWidth: true
                     PressButton {
-                        text: "保存并重新识别"
+                        text: root.sourcePathsBusy ? "识别中…" : "保存并重新识别"
                         primary: true
-                        onClicked: if (root.bridge)
-                            root.pathStatus = root.bridge.applySourcePaths(root.qqPath, root.wxPath, root.dtPath)
+                        enabled: !root.sourcePathsBusy && !!root.bridge
+                        onClicked: {
+                            root.sourcePathsBusy = true
+                            root.pathStatus = "正在保存路径并重新识别…"
+                            root.bridge.applySourcePaths(root.qqPath, root.wxPath, root.dtPath)
+                        }
                     }
                     Item { Layout.fillWidth: true }
                 }

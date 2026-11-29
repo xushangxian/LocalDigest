@@ -121,7 +121,8 @@ def refresh_wechat(progress: Callable[[str], None] | None = None,
                 "wechat_db_missing":
                     "未找到 message_*.db；路径请填到 xwechat_files 根目录（不是账号目录/message 目录）",
                 "wechat_key_missing":
-                    "未取到密钥；请保持微信已登录并运行、以管理员身份重试，无需逐个账号尝试",
+                    "未取到密钥；请保持微信已登录运行，并查看 logs/wechatkey.log 定位失败点"
+                    "（微信装在非标准位置时，可设环境变量 LOCALDIGEST_WEIXIN_DLL 指向 Weixin.dll）",
                 "wechat_none_decrypted":
                     "密钥与探测到的消息库不匹配；请确认当前登录的微信账号就是数据所属账号",
             }

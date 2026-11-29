@@ -175,18 +175,38 @@ def _auto_capture_wechat_key(
     返回 ``(key, owner_key)``；缓存写到归属账号自己的密钥路径，避免把 A 的钥匙
     存进 B 的缓存。没有任何账号被校验通过则返回 None。
     """
+    from localdigest import runlog
     from localdigest.core.discovery import discover_weixin_dll, find_wechat_pids
     from localdigest.core.memory_reader import DPAPICache
     from localdigest.core.wechat_key import extract_wechat_key
 
+    def note(msg: str, level: str = "log") -> None:
+        # 单独写 wechatkey.log：主日志只留最终结果，排障细节不刷屏
+        getattr(runlog, level)(f"[微信取钥] {msg}", topic="wechatkey")
+
     dlls = discover_weixin_dll()
     pids = find_wechat_pids()
+    note(f"探测到 {len(dlls)} 个 Weixin.dll、{len(pids)} 个微信进程")
+    for dll in dlls:
+        note(f"DLL 候选：{dll}")
+    if not dlls:
+        note("未找到 Weixin.dll：若微信装在非标准位置，请设置环境变量 "
+             "LOCALDIGEST_WEIXIN_DLL 指向该 dll 文件", "warn")
+    if not pids:
+        note("未发现运行中的微信进程：密钥只在微信运行时存在于内存，"
+             "请先启动微信并登录", "warn")
     if not dlls or not pids:
         return None
+
+    dll = dlls[0]
+    note(f"使用 DLL：{dll}")
     for pid in pids:
         for db, owner_key in db_owners:
+            def progress(text: str, _pid=pid, _db=db) -> None:
+                note(f"PID {_pid} / {Path(_db).name}：{text}")
+
             try:
-                hexkey = extract_wechat_key(dlls[0], db, pid)
+                hexkey = extract_wechat_key(dll, db, pid, progress=progress)
                 if hexkey:
                     key = bytes.fromhex(hexkey)
                     # 归属账号：把钥匙存到它自己的缓存，供后续刷新直接用
@@ -194,9 +214,12 @@ def _auto_capture_wechat_key(
                     owner_kp = accounts.account_key_path(owner_key)
                     owner_kp.parent.mkdir(parents=True, exist_ok=True)
                     DPAPICache(str(owner_kp)).store(key)
+                    note(f"取钥成功，归属账号 {owner_key}")
                     return key, owner_key
-            except Exception:  # noqa: BLE001 —— 非本账号 / 进程退出，试下一个
+            except Exception as e:  # noqa: BLE001 —— 非本账号 / 进程退出，试下一个
+                note(f"PID {pid} / {Path(db).name} 异常：{type(e).__name__}: {e}", "warn")
                 continue
+    note("所有「进程 × 账号库」组合均未取到有效密钥", "warn")
     return None
 
 
@@ -241,7 +264,7 @@ def refresh_wechat_snapshot() -> dict:
             if captured:
                 key = captured[0]
         if not key:
-            runlog.warn("微信密钥缺失（需管理员权限且微信已登录）")
+            runlog.warn("微信密钥缺失（详见 logs/wechatkey.log：DLL/进程/候选密钥逐项诊断）")
             out["error"] = "wechat_key_missing"
             return out
         return _write_wechat_plain(key, msgs, contacts, Path(outdir), out,
@@ -309,7 +332,7 @@ def refresh_wechat_snapshot() -> dict:
                 found = (key, owner)
 
     if not found:
-        runlog.warn("微信密钥缺失/无账号可解（需管理员权限且微信已登录）")
+        runlog.warn("微信密钥缺失/无账号可解（详见 logs/wechatkey.log 逐项诊断）")
         out["error"] = "wechat_key_missing"
         return out
 

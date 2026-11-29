@@ -212,20 +212,28 @@ def _extract_raw_key_candidates(pid: int) -> list[bytes]:
 
 # ---- 顶层：自动取钥 ----
 
-def extract_wechat_key(dll_path: str | Path, db_path: str | Path, pid: int) -> str | None:
+def extract_wechat_key(dll_path: str | Path, db_path: str | Path, pid: int,
+                       progress=None) -> str | None:
     """自动提取微信密钥，返回 64 位 hex；失败返回 None。
 
     参数：Weixin.dll 路径、加密库路径（msg0.db，取首页做校验）、微信进程 PID。
+    ``progress`` 可选：接收诊断文字（内存候选数等），失败时用于定位卡在哪一步。
     """
+    report = progress or (lambda _msg: None)
     internal = extract_internal_key(dll_path)
     db = Path(db_path)
     with open(db, "rb") as f:
         page = f.read(PAGE_SIZE)
     if len(page) < PAGE_SIZE:
+        report(f"库首页不足 {PAGE_SIZE} 字节，跳过校验")
         return None
 
-    for raw in _extract_raw_key_candidates(pid):
+    candidates = _extract_raw_key_candidates(pid)
+    report(f"内存扫描得到 {len(candidates)} 个候选密钥")
+    for raw in candidates:
         if _is_ok(raw, page, internal):
             final = _xor_raw_key(raw, internal)
+            report("候选密钥通过 DB 首页校验")
             return final.hex()
+    report("所有候选均未通过校验（微信版本/内部密钥可能不匹配）")
     return None

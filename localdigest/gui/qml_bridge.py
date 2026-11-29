@@ -1256,6 +1256,11 @@ class Backend(QObject):
     decryptPlatformProgress = Signal(str, str)   # (platform, text)
     decryptPlatformFinished = Signal(str, dict)  # (platform, result)
     scanFinished = Signal(dict)
+    # 「保存并重新识别」的即时反馈：点击后先 started（含路径解析摘要），
+    # 后台重扫结束再 finished。原先只有一次性返回值 + 短暂 toast，用户
+    # 单点一次看不到任何「进行中」状态，以为按钮没反应。
+    sourcePathsStarted = Signal(str)
+    sourcePathsFinished = Signal(bool, str)      # (ok, summary)
 
     def __init__(self, facade, parent=None) -> None:
         super().__init__(parent)
@@ -2131,14 +2136,19 @@ class Backend(QObject):
         def done(result) -> None:
             self.refreshPeers()
             self.loadSettings()
+            self.sourcePathsFinished.emit(True, summary + "；重新识别完成")
             self.toast.emit("已按新路径重新解密并扫描完成")
 
         def fail(message: str) -> None:
-            self.toast.emit("已保存路径，但重新解密失败：" + str(message)[:80])
+            detail = str(message)[:80]
+            self.sourcePathsFinished.emit(False, summary + "；重新识别失败：" + detail)
+            self.toast.emit("已保存路径，但重新解密失败：" + detail)
 
-        self.run_task(job, on_done=done, on_fail=fail)
         parts.append("已开始重新解密并扫描")
-        return "；".join(parts)
+        summary = "；".join(parts)
+        self.sourcePathsStarted.emit(summary)
+        self.run_task(job, on_done=done, on_fail=fail)
+        return summary
 
     @Slot()
     def requestAiDebug(self) -> None:  # noqa: N802
