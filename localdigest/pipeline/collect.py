@@ -33,6 +33,7 @@ def _media_signature(media_config: dict | None) -> str:
         "ocr1" if media_config.get("ocr_enabled") else "ocr0",
         "asr1" if media_config.get("asr_enabled") else "asr0",
         "att1" if media_config.get("attachment_enabled") else "att0",
+        "wxm1" if media_config.get("wechat_media_enabled") else "wxm0",
         f"m={media_config.get('asr_model_size') or 'small'}",
     ))
 

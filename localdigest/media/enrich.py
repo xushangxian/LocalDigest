@@ -148,6 +148,49 @@ def enrich_message(msg: Message, config: dict, llm_cfg: dict | None = None,
             _remember("ocr", src, rich)
             return _ret(_append_rich_text(msg, rich), "done")
 
+        if kind == "wechat_image":
+            # 微信 4.x 图片是加密 .dat（V0/V1/V2），md5 从 packed_info_data 提取。
+            # 内存红线：只解密当前这一张、OCR 完即释放，不预抓、不常驻第二套模型。
+            if not config.get("ocr_enabled") or not config.get("wechat_media_enabled"):
+                emit(f"{tag} 微信图片开关关闭 → 跳过")
+                return _ret(msg, "skipped", "wechat_media_disabled")
+            from localdigest.media import wechat_media as _wx
+            cands = list(getattr(msg, "media_candidates", None) or ())
+            src = cands[0] if cands else f"wx:{msg.peer}:{msg.msg_id}"
+            hit, cached = _cached("ocr", src)
+            if hit:
+                return _ret(_append_rich_text(msg, cached), "done")
+            explicit = ""
+            try:
+                from localdigest import settings_store as _ss
+                explicit = str(_ss.store.section("paths").get("wechat") or "")
+            except Exception:  # noqa: BLE001 —— 读不到设置就走自动探测
+                pass
+            dirs = _wx.wechat_account_dirs(explicit)
+            codes = _wx.find_kvcomm_codes()
+            raw, ver, path = _wx.locate_and_decrypt(
+                cands, msg.peer, msg.msg_id, dirs, codes=codes, on_log=emit)
+            if raw is None:
+                if config.get("miss_fallback", True):
+                    emit(f"{tag} 微信图片未能解密（{ver}）→ 降级为可读占位文本送判定")
+                    return _ret(replace(msg, text="[微信图片内容未能读取]"),
+                                "done", "wechat_image_decrypt_failed")
+                return _ret(msg, "failed", "wechat_image_decrypt_failed")
+            try:
+                t0 = time.monotonic()
+                rich = _wx.image_bytes_to_text(raw, on_log=emit)
+                emit(f"{tag} 微信图片 OCR 完成（{ver}，{time.monotonic() - t0:.2f}s，"
+                     f"{len(rich or '')} 字）：{(rich or '')[:120]}")
+            except Exception as e:  # noqa: BLE001
+                emit(f"{tag} 微信图片 OCR 失败：{type(e).__name__}: {e}")
+                if config.get("miss_fallback", True):
+                    return _ret(replace(msg, text="[微信图片内容未能读取]"),
+                                "done", "wechat_image_ocr_failed")
+                return _ret(msg, "failed", "wechat_image_ocr_failed")
+            _remember("ocr", src, rich)
+            return _ret(replace(_append_rich_text(msg, rich),
+                                media_path=path, media_kind="image"), "done")
+
         if kind == "inline_image":
             # 钉钉富文本内嵌图（名单/表格）：本体只有 authMediaId、附件路径全空，
             # 缓存又随时被钉钉删除 → 按图片尺寸查解密时留存的 OCR 快照。

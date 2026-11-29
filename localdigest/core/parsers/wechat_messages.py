@@ -91,10 +91,33 @@ def parse_wechat_message(row, peer: str) -> Message | None:
 
     text = _content_text(content)
     media_kind = ""
-    if not text:
+    candidates: tuple[str, ...] = ()
+    # 媒体类型以 local_type 为准：图片 BLOB 偶尔能误解码出可读字符，
+    # 不能只靠 text 为空来判断，否则会把图片当文本送进 LLM。
+    if not text or local_type in _WX_MEDIA_TYPES:
         if local_type in _WX_MEDIA_TYPES:
-            text = "[微信媒体消息]"   # 占位，非通知语义；富化层可据此跳过或处理
-            media_kind = "wechat_media"
+            # 微信 4.x 图片(3)是加密 .dat，md5 藏在 packed_info_data 的
+            # protobuf 里（早期探针只看 message_content 才误判「拿不到」）。
+            # 这里把候选 md5 带上，交给富化层按需解密单张，不预抓。
+            if local_type == 3:
+                media_kind = "wechat_image"
+                text = "[微信图片]"
+                sources = [content]
+                # 行可能带 packed_info_data（新解析路径注入），也可能是 dict-like
+                try:
+                    packed = row["packed_info_data"]
+                    if packed:
+                        sources.append(packed)
+                except (KeyError, IndexError, TypeError):
+                    pass
+                from localdigest.media.wechat_media import extract_md5_candidates
+                candidates = tuple(extract_md5_candidates(sources))
+            elif local_type == 43:
+                media_kind = "wechat_media"  # 视频：仍不支持，保留占位
+                text = "[微信视频]"
+            else:
+                media_kind = "wechat_media"
+                text = "[微信媒体消息]"   # 占位，非通知语义；富化层可据此跳过
         else:
             return None
     return Message(
@@ -103,4 +126,4 @@ def parse_wechat_message(row, peer: str) -> Message | None:
         sender_uid=str(row["real_sender_id"] or 0), sender_nick="",
         elem_type=local_type, text=text,
         raw=content if isinstance(content, (bytes, bytearray)) else b"",
-        media_kind=media_kind)
+        media_kind=media_kind, media_candidates=candidates)

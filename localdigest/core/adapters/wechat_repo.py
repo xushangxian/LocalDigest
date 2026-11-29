@@ -147,7 +147,10 @@ def iter_wechat_messages(msg_plain: str | Path,
                 try:
                     cols = {r[1] for r in conn.execute(f'PRAGMA table_info("{t}")')}
                     sel = ("local_id, local_type, real_sender_id, create_time, message_content"
-                           + (", server_id" if "server_id" in cols else ""))
+                           + (", server_id" if "server_id" in cols else "")
+                           # 微信 4.x 图片的 md5 藏在 packed_info_data protobuf 里，
+                           # 早期探针只读 message_content 才误判「拿不到 md5」。
+                           + (", packed_info_data" if "packed_info_data" in cols else ""))
                     cur = conn.execute(
                         f"SELECT {sel} FROM \"{t}\" WHERE {where} "
                         f"ORDER BY create_time, local_id", args)

@@ -96,6 +96,10 @@ class Message:
     # 本体不在附件里；enrich 阶段按尺寸查 OCR 快照，拿到名单/表格识别文本。
     inline_w: int = 0
     inline_h: int = 0
+    # 微信 4.x 图片 md5 候选（从 packed_info_data protobuf 提取）。可能多个
+    # （原图/缩略图/气泡图），enrich 按顺序逐个尝试定位 .dat 文件。带默认值
+    # 不破坏既有构造与测试。
+    media_candidates: tuple[str, ...] = ()
 
     @property
     def is_self(self) -> bool:
