@@ -13,7 +13,7 @@
 #define MyAppPublisher "LocalDigest"
 #define MyAppExeName "LocalDigest.exe"
 ; 产物目录：build_release.py 按日期命名，按实际情况修改
-#define MyBuildDir "..\..\dist\LocalDigest_20261126_v0.3.2"
+#define MyBuildDir "..\..\dist\LocalDigest_20261129_v0.3.2"
 
 [Setup]
 AppId={{8F3C1A72-5B49-4E2D-9A6F-1C7D0E8B4A31}
