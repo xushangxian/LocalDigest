@@ -76,7 +76,26 @@ def test_accept_blocks_heavy_deps(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
     ok = pkg.accept(name, "9.9.9")
     assert ok is False
     report = (out / "ACCEPTANCE.txt").read_text(encoding="utf-8")
-    assert "[FAIL] 未混入重依赖" in report
+    assert "[FAIL] 未混入 sk/scipy 重依赖" in report
+
+
+def test_accept_numpy_is_info_only(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """numpy 是 OCR 硬依赖、按需加载，只记 INFO 不拦截。"""
+    name = "LocalDigest_20990101_v9.9.9"
+    out = tmp_path / "dist" / name
+    (out / "_internal" / "localdigest" / "gui" / "qml").mkdir(parents=True)
+    (out / "_internal" / "models").mkdir(parents=True)
+    (out / "LocalDigest.exe").write_bytes(b"x" * (6 * 1024 * 1024))
+    (out / "BUILD_INFO.txt").write_text("version=9.9.9\n", encoding="utf-8")
+    (out / "_internal" / "localdigest" / "gui" / "qml" / "Main.qml").write_text("", encoding="utf-8")
+    (out / "_internal" / "models" / "notice_classifier.pure.json").write_text("{}", encoding="utf-8")
+    (out / "_internal" / "numpy").mkdir(parents=True)
+    monkeypatch.setattr(pkg, "ROOT", tmp_path)
+    monkeypatch.setattr(pkg, "_pyz_names", lambda n: set(pkg.PYZ_MUST_HAVE))
+    ok = pkg.accept(name, "9.9.9")
+    assert ok is True
+    report = (out / "ACCEPTANCE.txt").read_text(encoding="utf-8")
+    assert "[INFO] 按需依赖（OCR 用，不常驻）：numpy" in report
 
 
 def test_pyz_must_have_covers_wechat_media() -> None:
