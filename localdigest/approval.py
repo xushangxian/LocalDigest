@@ -363,6 +363,11 @@ def approve(message_key: str, title: str | None = None) -> dict:
         try:
             from localdigest.todos.store import link_todo_message
             link_todo_message(conn, tid, message_key, acct, "source")
+            # 名单派生项在送审时把「原通知」挂在审批 key 上（role=evidence），
+            # 批准时统一迁到真实 todo_id，否则详情按 todo_id 查会丢这条来源。
+            conn.execute(
+                "UPDATE OR IGNORE todo_message_links SET todo_id=? WHERE todo_id=?",
+                (tid, message_key))
         except Exception:  # noqa: BLE001
             pass
         conn.commit()

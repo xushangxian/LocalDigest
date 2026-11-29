@@ -17,6 +17,48 @@ import hashlib
 import re
 from typing import Any
 
+# 名单截图里常见「周六 / 周日 / 下周六」，按发布日所在周定位活动日。
+_WEEKDAY_CN = {"一": 0, "二": 1, "三": 2, "四": 3, "五": 4, "六": 5, "日": 6, "天": 6}
+_WEEKDAY_RE = re.compile(
+    r"(本|这|下)?\s*(?:星期|周|礼拜)\s*([一二三四五六日天1-7])")
+
+
+def _published_date(published: str | None) -> datetime.date | None:
+    s = str(published or "").strip()[:10]
+    if re.fullmatch(r"\d{4}-\d{2}-\d{2}", s):
+        try:
+            return datetime.date.fromisoformat(s)
+        except ValueError:
+            return None
+    return None
+
+
+def guess_weekday_day(text: str, published: str | None = None) -> str:
+    """从「周六 / 下周日 / 本周六」定位活动日 YYYY-MM-DD。
+
+    口径（用户 2026-11-29 确认）：
+    - 以消息发布日所在周为基准（周一为首），算出该周周几；
+    - 算出的日期**早于发布日**（如周日发图写周六）→ 顺延到下一周；
+    - 显式「下 X」固定顺延一周；结果标「需核对」由上层 note 承担。
+
+    无匹配 / 发布日无效返回空串。绝对日期优先于周几（见 guess_event_day）。
+    """
+    m = _WEEKDAY_RE.search(text or "")
+    pub = _published_date(published) or datetime.date.today()
+    if not m:
+        return ""
+    raw = m.group(2)
+    target = (_WEEKDAY_CN.get(raw) if not raw.isdigit()
+              else (int(raw) - 1) % 7)
+    if target is None:
+        return ""
+    monday = pub - datetime.timedelta(days=pub.weekday())
+    cand = monday + datetime.timedelta(days=target)
+    if m.group(1) == "下" or cand < pub:
+        cand += datetime.timedelta(days=7)
+    return cand.isoformat()
+
+
 # 报名/招募语义关键词（命中任一即视为报名类）。刻意宽一些，宁可多提醒。
 _SIGNUP_WORDS = (
     "报名", "招募", "招收", "招新", "招志愿者", "征集", "填写问卷", "问卷星",
@@ -137,7 +179,10 @@ def guess_event_day(text: str, published: str | None = None,
                 continue
             if best is None or iso < best:
                 best = iso
-    return best or ""
+    if best:
+        return best
+    # 没有绝对日期时，用「周六 / 周日」按发布当周定位（名单图常见）。
+    return guess_weekday_day(text, pub)
 
 
 def apply_signup_timing(msg: Any, analysis: dict) -> dict:
@@ -162,6 +207,11 @@ def apply_signup_timing(msg: Any, analysis: dict) -> dict:
     out["event_day"] = event_day
     # 报名待办「今天到期」：用当天 23:59:59，落在到期提醒窗口内又不突兀。
     out["due_at"] = pub + "T23:59:59"
+    # 标题统一标注「报名：」，让审批/待办页一眼区分「报名阶段」与
+    # 名单命中后派生的「参加：」活动待办。幂等：模型/原标题已带前缀则不重复。
+    title = str(out.get("title") or "").strip()
+    if title and not re.match(r"^报名\s*[:：]", title):
+        out["title"] = f"报名：{title}"[:40]
     return out
 
 
@@ -266,19 +316,37 @@ def derive_event_todo(conn, msg, name_result: dict, account: str = "") -> str:
         cols = set()
     if "event_day" not in cols or "is_signup" not in cols:
         return ""
-    # 同群最近的报名活动日 + 标题 + note/原文（用于解析真实开始时刻）
+    # 时间来源优先级：同群最近一条报名通知的 event_day（有引用）
+    #   > 名单图自身 OCR 里的「周六/周日」按发布当周定位（无引用）。
+    # 两条路径都要求 name_list_result=selected，名单没命中绝不派生活动待办。
     row = conn.execute(
-        "SELECT event_day, title, group_name, account, note, content FROM analysis_log "
+        "SELECT message_key, event_day, title, group_name, account, note, content FROM analysis_log "
         "WHERE peer=? AND is_signup=1 AND event_day!='' "
         "ORDER BY analyzed_at DESC LIMIT 1", (peer,)).fetchone()
-    if not row or not row[0]:
-        return ""
-    event_day = str(row[0])[:10]
-    src_title = (row[1] or "报名活动").strip()
-    group_name = row[2] or (getattr(msg, "peer", "") or "")
-    acct = account or (row[3] or "")
+    src_key = ""
+    weekday_fallback = False
+    if row and row[1]:
+        src_key = str(row[0] or "")
+        event_day = str(row[1])[:10]
+        src_title = (row[2] or "报名活动").strip()
+        group_name = row[3] or (getattr(msg, "peer", "") or "")
+        acct = account or (row[4] or "")
+        src_note = row[5] or ""
+        content_text = row[6] or ""
+    else:
+        # 名单图没有引用之前的通知：用图里的周几 + 发送当周算活动日。
+        pub = publish_day(getattr(msg, "time", None))
+        event_day = guess_weekday_day(getattr(msg, "text", "") or "", pub)
+        if not event_day:
+            return ""  # 既无关联活动日、图里也无周几 → 不猜日期
+        weekday_fallback = True
+        src_title = ""
+        group_name = getattr(msg, "peer", "") or ""
+        acct = account
+        src_note = ""
+        content_text = getattr(msg, "text", "") or ""
     # 真实开始时刻：优先 note（LLM 已抽成「15:30开始」），再退原文 content。
-    clock = extract_start_clock(row[4] or "") or extract_start_clock(row[5] or "")
+    clock = extract_start_clock(src_note) or extract_start_clock(content_text)
 
     base = getattr(msg, "msg_id", "")
     from localdigest.processing.store import message_key
@@ -292,8 +360,23 @@ def derive_event_todo(conn, msg, name_result: dict, account: str = "") -> str:
             "SELECT 1 FROM analysis_log WHERE message_key=?", (key,)).fetchone():
         return ""  # 已派生过
 
-    title = f"参加：{src_title}"[:40]
+    if src_title:
+        # 报名通知标题已统一带「报名：」前缀，派生「参加：」活动待办时去掉，
+        # 避免出现「参加：报名：活动名」双层前缀。
+        clean_title = re.sub(r"^报名\s*[:：]", "", str(src_title).strip())
+        title = f"参加：{clean_title or src_title}"[:40]
+    else:
+        # 无引用：从名单 OCR 首行取事项名，取不到就用群名，绝不空标题。
+        ocr = str(getattr(msg, "text", "") or "")
+        if "[名单/图片文字识别]" in ocr:
+            ocr = ocr.split("[名单/图片文字识别]", 1)[1]
+        lines = [ln.strip() for ln in ocr.split("\n") if ln.strip()]
+        head = next((ln for ln in lines
+                     if 2 <= len(ln) <= 20 and not re.fullmatch(r"[\d\s、.：:]+", ln)), "")
+        title = (f"名单入选：{head}" if head else f"名单入选：{group_name}")[:40]
     note = (name_result.get("name_list_summary") or "名单 OCR 命中，已入选")
+    if weekday_fallback:
+        note += "；时间据名单图周几推定，需核对"
     summary = name_result.get("name_list_summary") or ""
     matches = name_result.get("name_list_matches") or []
     import json
@@ -323,11 +406,23 @@ def derive_event_todo(conn, msg, name_result: dict, account: str = "") -> str:
              getattr(msg, "text", "") or "", rh, 1, title, note, "activity", "mid", due_at,
              "pending_approval", None, now, "selected", matches_json, summary, 0, event_day))
         conn.commit()
-        # 名单命中=报名阶段结束：归档同活动的报名提醒，避免「招募」与
-        # 「参加：招募」两条重复待办并存（派生已幂等，归档同样幂等）。
-        archive_superseded_signup(
-            conn, peer=peer, group_name=group_name, account=acct,
-            event_day=event_day, source_title=src_title)
+        if src_title:
+            # 名单命中=报名阶段结束：归档同活动的报名提醒，避免「招募」与
+            # 「参加：招募」两条重复待办并存（派生已幂等，归档同样幂等）。
+            archive_superseded_signup(
+                conn, peer=peer, group_name=group_name, account=acct,
+                event_day=event_day, source_title=src_title)
+        # 有引用时留关联证据：先挂在审批 key 上，批准时由 approval 统一
+        # 迁到真实 todo_id。无引用名单图没有原通知，自然不写证据。
+        if src_key:
+            try:
+                conn.execute(
+                    "INSERT OR IGNORE INTO todo_message_links"
+                    "(todo_id, message_key, account, role) VALUES (?,?,?,?)",
+                    (key, src_key, acct, "evidence"))
+                conn.commit()
+            except Exception:  # noqa: BLE001 —— 老库无表时跳过，不影响主链
+                pass
         return key
     except Exception:  # noqa: BLE001 —— 派生失败不影响主判定
         return ""
