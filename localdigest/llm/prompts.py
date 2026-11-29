@@ -42,6 +42,7 @@ low：仅告知性、无需行动
 - 是通知的元素：{{"is_notice": true, "category": "activity", "importance": "mid", "title": "简短中文标题", "time_expr": "6月5日9:00", "due_at": "2026-06-05T09:00:00", "is_correction": false, "note": "时间；地点；要求"}}
 - 不是通知：输出 []。
 - title 不超过 20 字。note 用「；」分隔要点，无细节填 ""。
+- 原文里若有报名/详情链接（http:// 或 https:// 开头），必须**原样完整摘录**到 note 里（保留 # 等符号），不要省略或改写成「见链接」。
 - due_at 无时间信息填 null，格式必须是 YYYY-MM-DDTHH:MM:SS。
 
 【示例1】
@@ -91,7 +92,7 @@ RETRY_PROMPT = """只输出一个 JSON 对象，不要数组、不要解释、�
 消息内容：{content}
 
 对象字段：is_notice（true/false）、category（homework/exam/activity/other）、importance（low/mid/high）、title（不超过20字）、time_expr（原文时间串，原样摘录，无则 null）、due_at（YYYY-MM-DDTHH:MM:SS 或 null，仅参考）、is_correction（是否改期 true/false）、note（要点，可空字符串）。
-含具体事项（会议/课程/活动/作业/缴费等）及时间/地点/对象之一就要输出 is_notice=true。time_expr 务必原样摘录原文时间；due_at 可留 null。出现「改为/延期/更正/原定X现Y」时 is_correction=true。"""
+含具体事项（会议/课程/活动/作业/缴费等）及时间/地点/对象之一就要输出 is_notice=true。time_expr 务必原样摘录原文时间；due_at 可留 null。出现「改为/延期/更正/原定X现Y」时 is_correction=true。原文的 http/https 链接必须原样完整放进 note（含 # 等符号），不要省略。"""
 
 
 def render_prompt(template: str, **values) -> str:

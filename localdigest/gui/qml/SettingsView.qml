@@ -1,6 +1,7 @@
 pragma ComponentBehavior: Bound
 import QtQuick
 import QtQuick.Layouts
+import QtQuick.Controls
 
 // 设置页：账号 / 监听范围 / 存储位置 / AI / 推送 / 间隔 / 提醒 / 外观 / 日历。
 // 所有读写都经 Bridge → AppFacade；解密走线程池，进度用 signal 回传。
@@ -61,6 +62,10 @@ Item {
     // 取钥解密：待确认的平台（qq/wechat 需要先弹「退出重登」确认框）
     property string pendingDecryptPlatform: ""
     property string decryptPlatformText: ""
+
+    // 请求切到 AI 调试页：直接由 Main 的 settingsComponent 接，绕开 Python
+    // 信号中间层（Loader 懒加载偶发时序下 Python 信号收不到的兜底）。
+    signal openAiDebugRequested()
 
     // 设置页二级导航：0=账号与存储 1=监听范围 2=AI配置 3=扫描提醒 4=推送渠道 5=日历订阅 6=外观主题
     property int settingsSection: 0
@@ -222,16 +227,28 @@ Item {
         feedbackTimer.restart()
     }
 
-    // 页头「保存」：只包含共用一个保存按钮的几组（AI / 推送 / 间隔 / 提醒）。
-    // 账号、路径、监听范围各自有立即生效的按钮，不在这里；外观设置已移除但保留主题默认值。
-    function saveSharedSettings() {
+    // 各分区保存：每个需要保存的页面都有自己的按钮；页头「保存设置」
+    // 是这三个函数的并集（一键保存全部表单），两者保存的是同一份数据。
+    function saveAiSettings() {
         if (!bridge) return
         bridge.saveLlm(llmKind, ollamaEndpoint, ollamaModel,
                        openaiEndpoint, openaiModel, openaiKey)
+    }
+    function savePushSettings() {
+        if (!bridge) return
         bridge.savePush(wxpusher, serverchan, pushplus, quietStart, quietEnd)
+    }
+    function saveScanSettings() {
+        if (!bridge) return
         bridge.saveIntervals(parseInt(scanInterval) || 60,
                              parseInt(refreshInterval) || 600)
         bridge.saveNotify(pendingToast, dueRemind, parseInt(dueMinutes) || 30)
+    }
+    // 页头「保存设置」= 上面三组一次性全存（账号/路径/监听/外观各有自己的即时按钮）。
+    function saveSharedSettings() {
+        saveAiSettings()
+        savePushSettings()
+        saveScanSettings()
     }
 
     Component.onCompleted: if (bridge) { bridge.loadSettings(); bridge.refreshPeers() }
@@ -308,8 +325,14 @@ Item {
 
         AppButton {
             objectName: "saveSharedSettingsButton"
-            text: "保存设置"
+            text: "保存全部设置"
             variant: "primary"
+            // AI 配置 / 推送渠道 / 扫描提醒三组共用的「一键全存」快捷入口。
+            // 这三页内部也各有自己的保存按钮；账号/路径/监听/外观是即时生效、
+            // 不走这里。保留本按钮只是省去用户来回切页逐页保存。
+            ToolTip.text: "一键保存 AI 配置、推送渠道、扫描与提醒三组（这三页也有各自的保存按钮）"
+            ToolTip.visible: tipHover.hovered
+            HoverHandler { id: tipHover }
             onClicked: root.saveSharedSettings()
         }
     }
@@ -1131,9 +1154,13 @@ Item {
                 RowLayout {
                     Layout.fillWidth: true
                     PressButton {
-                        text: "打开 AI 调试 / 对话"
+                        text: "保存 AI 配置"
                         primary: true
-                        onClicked: if (root.bridge) root.bridge.requestAiDebug()
+                        onClicked: root.saveAiSettings()
+                    }
+                    PressButton {
+                        text: "打开 AI 调试 / 对话"
+                        onClicked: root.openAiDebugRequested()   // QML 直连 Main（可靠）
                     }
                     Item { Layout.fillWidth: true }
                 }
@@ -1203,8 +1230,12 @@ Item {
                     Layout.fillWidth: true
                     spacing: 8
                     PressButton {
-                        text: "测试推送"
+                        text: "保存推送设置"
                         primary: true
+                        onClicked: root.savePushSettings()
+                    }
+                    PressButton {
+                        text: "测试推送"
                         onClicked: if (root.bridge) root.llmTestText = root.bridge.testPush()
                     }
                     Item { Layout.fillWidth: true }
@@ -1253,6 +1284,15 @@ Item {
                     text: root.dueMinutes
                     onTextChanged: root.dueMinutes = text
                     enabled: root.dueRemind
+                }
+                RowLayout {
+                    Layout.fillWidth: true
+                    PressButton {
+                        text: "保存扫描与提醒"
+                        primary: true
+                        onClicked: root.saveScanSettings()
+                    }
+                    Item { Layout.fillWidth: true }
                 }
             }
                 }  // scheduleForm

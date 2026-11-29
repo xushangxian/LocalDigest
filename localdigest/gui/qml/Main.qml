@@ -430,7 +430,10 @@ Item {
                     }
                     Component {
                         id: settingsComponent
-                        SettingsView { bridge: root.bridge }
+                        SettingsView {
+                            bridge: root.bridge
+                            onOpenAiDebugRequested: root.selectPage(3)
+                        }
                     }
                 }
             }

@@ -320,6 +320,19 @@ class LocalFacade:
         settings_store.store.update({"paths": paths})
         runlog.log(f"聊天记录存储位置已更新：QQ={qq or '自动'}；微信={wechat or '自动'}；"
                    f"钉钉={dingtalk or '自动'}", topic="paths")
+        # 路径变了，旧的「源库无变化」签名必须作废，否则下一次扫描会直接
+        # unchanged 跳过、永远读旧库——这就是「保存并重新识别」没反应的根因。
+        try:
+            from localdigest.runtime.snapshots import invalidate_source_signatures
+            invalidate_source_signatures()
+        except Exception:  # noqa: BLE001 —— 缓存清理失败不阻断保存
+            pass
+        # 账号显示名/会话列表缓存也随路径失效
+        try:
+            from localdigest.decrypt_service import clear_label_cache
+            clear_label_cache()
+        except Exception:  # noqa: BLE001
+            pass
         accounts.refresh_registry()
         qq_dbs = accounts.qq_db_candidates()
         wx_roots = accounts._wechat_root_dirs()

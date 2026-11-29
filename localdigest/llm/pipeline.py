@@ -308,6 +308,47 @@ def _retry_needed(raw: str, items: list[dict]) -> bool:
     return compact not in ("[]", "[ ]", "[\n]", "")
 
 
+# ---------------------------------------------------------------- 原文链接保留
+# 报名链接（问卷星/腾讯文档/钉钉表单等）是待办里最关键的可行动信息，但小模型
+# 常把它当作「噪音」从 note 里删掉。这里做确定性兜底：从原文抽取 URL，凡是模型
+# 结果没带上的，统一补进 note。不改动 title/time/分类，不参与任何判定。
+_URL_RE = re.compile(r"https?://[^\s\u4e00-\u9fff“”\"'<>（）()，,；;。]+")
+# 结尾常见标点/碎片（URL 里的 # 是合法片段标识，必须保留）
+_URL_TRAILING = "。，、；：！？）)]】》\"'”’"
+
+
+def _extract_urls(text: str) -> list[str]:
+    out: list[str] = []
+    seen: set[str] = set()
+    for m in _URL_RE.finditer(text or ""):
+        url = m.group(0).rstrip(_URL_TRAILING)
+        if url and url not in seen:
+            seen.add(url)
+            out.append(url)
+    return out
+
+
+def restore_links_from_source(items: list[dict], source_text: str) -> list[dict]:
+    """把原文里的 URL 补进每条通知的 note（模型已带上的不重复添加）。
+
+    note 用「；」分隔要点；链接追加为「报名/详情链接：URL」，前端据此渲染成
+    可点击超链接。纯文本抽取，绝不改判定链其它字段。
+    """
+    urls = _extract_urls(source_text)
+    if not urls or not items:
+        return items
+    for it in items:
+        if not isinstance(it, dict):
+            continue
+        note = str(it.get("note") or "")
+        missing = [u for u in urls if u not in note]
+        if not missing:
+            continue
+        suffix = "；".join(f"报名/详情链接：{u}" for u in missing)
+        it["note"] = (note + "；" + suffix).lstrip("；") if note else suffix
+    return items
+
+
 def analyze_prompt(backend: LLMBackend, prompt: str,
                    retry_prompt: str | None = None,
                    source_text: str = "", when: datetime | None = None,
@@ -317,6 +358,7 @@ def analyze_prompt(backend: LLMBackend, prompt: str,
     - 输出不是 JSON → 用短提示词重试一次；
     - 仍没有结果 → 用规则兜底（只认「有时间 + 有事项词」的消息），
       避免小模型偶发返回 [] 把明显通知漏掉。
+    - 原文里的 URL 一律补进 note（模型常把报名链接当噪音删掉）。
     """
     from localdigest.llm.fallback import rule_based_notice
 
@@ -326,14 +368,14 @@ def analyze_prompt(backend: LLMBackend, prompt: str,
         raw2 = backend.complete(retry_prompt)
         items2 = extract_json_array(raw2)
         if items2:
-            return items2, raw2
+            return restore_links_from_source(items2, source_text), raw2
         if (raw2 or "").strip() not in ("[]", "[ ]", ""):
             raw = raw2   # 保留真正失败的输出，便于界面排查
     if not items and source_text:
         fb = rule_based_notice(source_text, when, my_names=my_names)
         if fb:
-            return fb, raw + "\n[规则兜底]"
-    return items, raw
+            return restore_links_from_source(fb, source_text), raw + "\n[规则兜底]"
+    return restore_links_from_source(items, source_text), raw
 
 
 # 碎片补充句：这些是同群通知被拆条后的「尾巴」，单独看没有实义事项，

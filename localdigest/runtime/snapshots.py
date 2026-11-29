@@ -55,6 +55,23 @@ _last_src_sig: tuple | None = None
 _wechat_last_sig: tuple | None = None
 
 
+def invalidate_source_signatures() -> None:
+    """清空三平台「源库没变化就跳过解密」的签名缓存。
+
+    用户在设置页修改聊天记录路径后必须调用：否则新路径的库会被旧签名
+    「unchanged」挡掉，点「保存并重新识别」看起来毫无反应。密钥 DPAPI 缓存
+    由解密模块自行按 key_path 管理，这里只负责快照签名。
+    """
+    global _last_src_sig, _wechat_last_sig, _dingtalk_last_sig
+    _last_src_sig = None
+    _wechat_last_sig = None
+    # 钉钉签名变量在本文件后面定义；模块导入完成后调用，必定已存在。
+    try:
+        _dingtalk_last_sig = None  # noqa: F821
+    except NameError:  # pragma: no cover —— 导入过程中的保护，正常不会走到
+        pass
+
+
 def _source_signature(src: Path) -> tuple:
     """源库（路径 + .db/-wal 的 mtime/大小）签名，用于「没变化就跳过解密」。"""
     sig: list = [str(src)]

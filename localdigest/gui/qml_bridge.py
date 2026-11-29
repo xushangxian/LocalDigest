@@ -2092,6 +2092,21 @@ class Backend(QObject):
         self._account_info = self._build_account_info()
         self.accountInfoChanged.emit()
         self.refreshPeers()
+        # 「保存并重新识别」必须真的重新解密+扫描：只保存路径的话，用户改完
+        # 微信路径后界面毫无变化（签名缓存已在 facade 里清掉，这里触发一轮）。
+        def job():
+            return self._facade.scan()
+
+        def done(result) -> None:
+            self.refreshPeers()
+            self.loadSettings()
+            self.toast.emit("已按新路径重新解密并扫描完成")
+
+        def fail(message: str) -> None:
+            self.toast.emit("已保存路径，但重新解密失败：" + str(message)[:80])
+
+        self.run_task(job, on_done=done, on_fail=fail)
+        parts.append("已开始重新解密并扫描")
         return "；".join(parts)
 
     @Slot()
@@ -3065,6 +3080,18 @@ class Backend(QObject):
         from PySide6.QtGui import QDesktopServices
 
         QDesktopServices.openUrl(QUrl(self.subscription_url))
+
+    @Slot(str)
+    def openUrl(self, url: str) -> None:  # noqa: N802
+        """在默认浏览器打开待办里的报名/详情链接。只放行 http(s)，防恶意协议。"""
+        from PySide6.QtCore import QUrl
+        from PySide6.QtGui import QDesktopServices
+
+        value = str(url or "").strip()
+        if not value.lower().startswith(("http://", "https://")):
+            self.toast.emit("链接协议不受支持（仅允许 http/https）")
+            return
+        QDesktopServices.openUrl(QUrl(value, QUrl.TolerantMode))
 
     @Slot(str, result=bool)
     def copyText(self, text: str) -> bool:  # noqa: N802
