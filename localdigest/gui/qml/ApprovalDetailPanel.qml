@@ -350,12 +350,14 @@ Rectangle {
             }
             AppButton {
                 objectName: "detailRejectButton"
+                enabled: !panel.record || panel.record.status !== "rule_dropped"
                 text: "拒绝"
                 variant: "danger"
                 onClicked: panel.rejectRequested(panel.row)
             }
             AppButton {
                 objectName: "detailApproveButton"
+                enabled: !panel.record || panel.record.status !== "rule_dropped"
                 text: "批准"
                 variant: "primary"
                 onClicked: panel.approveRequested(panel.row, panel.record.suggestTitle || "")

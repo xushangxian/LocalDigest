@@ -40,6 +40,7 @@ class AppFacade(Protocol):
     def pending_approvals(self, limit: int = 200,
                           include_low_relevance: bool = False) -> list[dict]: ...
     def needs_review_queue(self, limit: int = 200) -> list[dict]: ...
+    def filtered_records(self, limit: int = 200) -> list[dict]: ...
     def pending_count(self) -> int: ...
     def approve(self, message_key: str, title: str | None = None) -> dict: ...
     def reject(self, message_key: str) -> dict: ...
@@ -190,6 +191,11 @@ class LocalFacade:
         """P0-6：变更待人工恢复列表（曾拒绝/屏蔽且正文变化）。"""
         from localdigest import approval
         return approval.needs_review_queue(limit=limit)
+
+    def filtered_records(self, limit=200):
+        """规则层丢弃的审计记录（只读，不可审批）。"""
+        from localdigest import approval
+        return approval.filtered_queue(limit=limit)
 
     def approve(self, message_key, title=None):
         from localdigest import approval

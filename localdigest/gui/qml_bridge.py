@@ -1281,6 +1281,7 @@ class Backend(QObject):
         self._approval_search = ""
         self._approval_category = ""
         self._show_low_relevance = False     # P0-13：默认过滤低相关审批项
+        self._show_filtered = False          # 规则丢弃审计（与低相关互斥）
         self._calendar_month = None          # "YYYY-MM"，None = 跟随当前月份
         self._selected_day = None            # "YYYY-MM-DD"
         self._calendar_rows: list[dict] = []
@@ -1392,6 +1393,11 @@ class Backend(QObject):
     def monitorScopeEmpty(self) -> bool:  # noqa: N802
         """没有可监听会话，或尚未勾选任何会话（首启引导用）。"""
         return self._monitor_scope_empty
+
+    @Property(bool, notify=approvalsFilterChanged)
+    def showFiltered(self) -> bool:  # noqa: N802
+        """是否显示规则层丢弃的审计记录（只读，不可审批）。"""
+        return self._show_filtered
 
     @Property(bool, notify=settingsSaved)
     def forceAllLlm(self) -> bool:  # noqa: N802
@@ -1825,15 +1831,22 @@ class Backend(QObject):
     # ---------------------------------------------------------- 审批
     @Slot()
     def refreshApprovals(self) -> None:  # noqa: N802
-        # P0-13：默认过滤低相关项，记录不物理删除；开关开启后一并显示。
-        items = list(self._facade.pending_approvals(
-            limit=200, include_low_relevance=self._show_low_relevance) or [])
-        # P0-6：并入「变更待人工恢复」（曾拒绝/屏蔽且正文被改）。
-        # 这些行 status=needs_review，用户批准即人工恢复审批；不自动重建。
-        try:
-            items += list(self._facade.needs_review_queue(limit=200) or [])
-        except Exception:  # noqa: BLE001 —— 老 facade 无此方法时按原行为
-            pass
+        if self._show_filtered:
+            # 规则丢弃审计：只读记录，不并入待审批/变更恢复。
+            try:
+                items = list(self._facade.filtered_records(limit=200) or [])
+            except Exception:  # noqa: BLE001 —— 老 facade 无此接口时显示空
+                items = []
+        else:
+            # P0-13：默认过滤低相关项，记录不物理删除；开关开启后一并显示。
+            items = list(self._facade.pending_approvals(
+                limit=200, include_low_relevance=self._show_low_relevance) or [])
+            # P0-6：并入「变更待人工恢复」（曾拒绝/屏蔽且正文被改）。
+            # 这些行 status=needs_review，用户批准即人工恢复审批；不自动重建。
+            try:
+                items += list(self._facade.needs_review_queue(limit=200) or [])
+            except Exception:  # noqa: BLE001 —— 老 facade 无此方法时按原行为
+                pass
         if self._approval_category:
             def _cat(it: dict) -> str:
                 raw = str(it.get("category") or "other")
@@ -1878,6 +1891,20 @@ class Backend(QObject):
         if show == self._show_low_relevance:
             return
         self._show_low_relevance = show
+        if show:
+            self._show_filtered = False
+        self.approvalsFilterChanged.emit()
+        self.refreshApprovals()
+
+    @Slot(bool)
+    def setShowFiltered(self, show: bool) -> None:  # noqa: N802
+        """切换规则丢弃审计视图（与低相关互斥）。"""
+        show = bool(show)
+        if show == self._show_filtered:
+            return
+        self._show_filtered = show
+        if show:
+            self._show_low_relevance = False
         self.approvalsFilterChanged.emit()
         self.refreshApprovals()
 

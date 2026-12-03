@@ -103,6 +103,13 @@ Item {
                 onClicked: if (root.bridge)
                                root.bridge.setShowLowRelevance(!root.bridge.showLowRelevance)
             }
+            AppButton {
+                text: root.bridge && root.bridge.showFiltered ? "已过滤✓" : "已过滤"
+                variant: "ghost"
+                selected: root.bridge && root.bridge.showFiltered
+                onClicked: if (root.bridge)
+                               root.bridge.setShowFiltered(!root.bridge.showFiltered)
+            }
 
             Item { Layout.fillWidth: true }
 

@@ -107,6 +107,25 @@ def needs_review_queue(limit: int = 200) -> list[dict]:
         conn.close()
 
 
+def filtered_queue(limit: int = 200) -> list[dict]:
+    """规则层确定丢弃的消息审计列表（只读，不可审批）。"""
+    config.ensure_dirs()
+    conn = sqlite3.connect(Path(config.data_dir) / "digest.sqlite3")
+    conn.row_factory = sqlite3.Row
+    try:
+        clause, params = _account_clause(conn)
+        rows = conn.execute(
+            "SELECT * FROM analysis_log WHERE result='rule_dropped'" + clause +
+            " ORDER BY analyzed_at DESC LIMIT ?",
+            (*params, limit),
+        ).fetchall()
+        return [dict(r) for r in rows]
+    except sqlite3.OperationalError:
+        return []
+    finally:
+        conn.close()
+
+
 def pending_count() -> int:
     """待审批数量（供导航未读角标）。轻量查询，不怕表没建。"""
     config.ensure_dirs()
