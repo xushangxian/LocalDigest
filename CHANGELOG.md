@@ -46,8 +46,27 @@
   - 无 token → `401`
   - 错误 token → `401`
   - 正确 token → `200`（12,757 字节日历数据）
-- 打包验证：见产物目录内 `BUILD_INFO.txt` 与 `ACCEPTANCE.txt`（结构完整性、关键模块入包、重依赖拦截）。
+- 打包验证：`dist/LocalDigest_20261203_v0.3.5/`，`python tools/package.py` 一次完成全量测试、PyInstaller 构建与产物验收；`ACCEPTANCE.txt` 全部 PASS（主程序 18 MB、BUILD_INFO 版本一致、QML 与轻量权重齐全、2692 个模块入包、未混入 sklearn/scipy，numpy 仅作 OCR 按需依赖）。
+- 本次会话权限非管理员，exe 的 `requireAdministrator` manifest 使自动启动验证返回 WinError 740；**端口假启动修复需在管理员会话中启动 exe 后复核**（步骤见下）。源码侧的 HTTP 鉴权已用独立端口真实验证。
 - 运行中的旧实例未被修改；源码改动需要重新打包才会在 exe 中生效。
+
+#### 打包版运行复核步骤（管理员终端）
+
+```bat
+cd /d "C:\Users\Xuchaoyuyuyu\Desktop\LocalDigest_干净版\dist\LocalDigest_20261203_v0.3.5"
+set LOCALDIGEST_TOKEN=verify123
+LocalDigest.exe
+```
+
+另开终端检查（预期 401 / 401 / 200）：
+
+```bash
+curl -s -o /dev/null -w "%{http_code}\n" "http://127.0.0.1:8766/calendar.ics"
+curl -s -o /dev/null -w "%{http_code}\n" "http://127.0.0.1:8766/calendar.ics?token=wrong"
+curl -s -o /dev/null -w "%{http_code}\n" "http://127.0.0.1:8766/calendar.ics?token=verify123"
+```
+
+同时查看产物目录 `logs/localdigest.log`：只有端口真正监听后才会出现「日历订阅服务已启动」；若启动失败应看到明确的错误行而非静默成功。
 
 ### 五、明确未做
 
