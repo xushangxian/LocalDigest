@@ -133,11 +133,19 @@ def ensure_schema(conn: sqlite3.Connection) -> None:
     """建三张影子表 + 补列。任何异常只告警，不抛出。"""
     try:
         conn.executescript(SCHEMA)
+        # 先探测列再补：老库每轮扫描都会走到这里，无条件 ALTER 会刷
+        # duplicate column WARN，把真正的异常淹没。
+        cols = {r[1] for r in conn.execute("PRAGMA table_info(pipeline_metrics)")}
         for stmt in MIGRATIONS:
+            parts = stmt.split()
+            column = parts[5] if len(parts) > 5 else ""
+            if column and column in cols:
+                continue
             try:
                 conn.execute(stmt)
+                cols.add(column)
             except sqlite3.OperationalError as e:
-                _warn(f"补列失败（可能已存在）：{e}")
+                _warn(f"补列失败：{e}")
         conn.commit()
     except Exception as e:  # noqa: BLE001
         _warn(f"建表失败：{type(e).__name__}: {e}")
