@@ -215,6 +215,27 @@ class ProcessingStore:
         except Exception:  # noqa: BLE001
             pass
 
+    def record_rule_drop(self, msg: Message, group_name: str,
+                         rule: str, reason: str) -> None:
+        """规则层确定丢弃的消息留一条审计行。
+
+        用最小列集 + INSERT OR IGNORE：绝不覆盖已经写入的真实判定行，
+        也不新增列（note 列由 MIGRATIONS 补齐）。失败只吞异常，不影响判定链。
+        """
+        try:
+            self.conn.execute(
+                "INSERT OR IGNORE INTO analysis_log "
+                "(message_key, account, table_name, peer, group_name, sender, "
+                " content, is_notice, note, result, analyzed_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, 'rule_dropped', ?)",
+                (message_key(msg), _acct(), msg.table, msg.peer, group_name or "",
+                 msg.sender_nick or "", (msg.text or "")[:500],
+                 f"rule={rule}; reason={reason}", _now_iso()),
+            )
+            self.conn.commit()
+        except Exception:  # noqa: BLE001 —— 审计旁路，绝不影响判定
+            pass
+
     def mark_analyzed(self, msg: Message) -> None:
         key = message_key(msg)
         self.conn.execute(

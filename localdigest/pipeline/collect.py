@@ -679,6 +679,13 @@ def collect_once(source: MessageSource, ledger: Ledger, judge: Judge,
                                              identities.get(msg.peer), source="rule")
                     except Exception:  # noqa: BLE001
                         pass
+                    # 规则丢弃也留一条可追溯记录（FakeLedger 可不支持，探测调用）。
+                    try:
+                        _record_drop = getattr(ledger, "record_rule_drop", None)
+                        if callable(_record_drop):
+                            _record_drop(msg, gname, _decision.rule, _decision.reason)
+                    except Exception:  # noqa: BLE001
+                        pass
                     ledger.mark_analyzed(msg)
                     return
             except Exception:  # noqa: BLE001 —— 规则层异常绝不影响判定链

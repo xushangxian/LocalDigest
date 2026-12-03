@@ -21,6 +21,10 @@ class FakeLedger:
     def __init__(self):
         self.analyzed = []
         self.training = []
+        self.rule_drops = []
+
+    def record_rule_drop(self, msg, group_name, rule, reason):
+        self.rule_drops.append((msg.msg_id, rule, reason))
 
     def record(self, msg, media_signature=""):
         return "new"
@@ -96,6 +100,8 @@ def test_ack_dropped_by_rule_layer():
     assert judge.calls == [], "ack 不应送 LLM"
     assert 1 in ledger.analyzed, "被拦消息仍要标记 analyzed 防重扫"
     assert judge.backend.usage["rule_drops"] == 1, "应记 rule_drops 指标"
+    assert len(ledger.rule_drops) == 1, "规则丢弃要留审计行"
+    assert ledger.rule_drops[0][1] == "ack"
 
 
 def test_rule_layer_off_ack_reaches_pipeline_gate():

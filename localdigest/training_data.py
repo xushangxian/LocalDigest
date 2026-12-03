@@ -60,7 +60,11 @@ def backfill_from_analysis_log(conn: sqlite3.Connection) -> int:
     之外的字段。
     """
     shadow.ensure_schema(conn)
-    rows = conn.execute("SELECT * FROM analysis_log").fetchall()
+    # rule_dropped 是规则层丢弃的审计行，不是模型判定样本；
+    # 排除它，避免门禁分母虚高和负样本重复计数（旧库 NULL result 仍要回填）。
+    rows = conn.execute(
+        "SELECT * FROM analysis_log "
+        "WHERE (result IS NULL OR result != 'rule_dropped')").fetchall()
     done = 0
     for row in rows:
         r = dict(row)
