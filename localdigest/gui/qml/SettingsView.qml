@@ -118,7 +118,7 @@ Item {
         ollamaModel = l.ollama_model || ""
         openaiEndpoint = l.openai_endpoint || ""
         openaiModel = l.openai_model || ""
-        openaiKey = l.openai_api_key || ""
+        openaiKey = l.openai_api_key ? "\u2022\u2022\u2022\u2022\u2022\u2022\u2022\u2022" : ""
         autoApprove = s.auto_approve === true
         var cf = s.classifier || {}
         forceAllLlm = cf.force_all_llm === true

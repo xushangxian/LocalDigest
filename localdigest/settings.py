@@ -45,6 +45,15 @@ def get_auto_approve() -> bool:
 
 # ---------------------------------------------------------------- AI 配置
 
+def _secret_key() -> str:
+    """API Key 优先走本机凭据存储；失败降级到 .env（secret_store 内部已吞异常）。"""
+    try:
+        from localdigest import secret_store
+        return secret_store.load_api_key()
+    except Exception:  # noqa: BLE001
+        return config.llm_openai_api_key or ""
+
+
 def get_llm_config() -> dict:
     env = load_settings().get("llm") or {}
     return {
@@ -52,7 +61,7 @@ def get_llm_config() -> dict:
         "ollama_endpoint": env.get("ollama_endpoint") or config.llm_ollama_endpoint,
         "ollama_model": env.get("ollama_model") or config.llm_ollama_model,
         "openai_endpoint": env.get("openai_endpoint") or config.llm_openai_endpoint,
-        "openai_api_key": env.get("openai_api_key") or config.llm_openai_api_key,
+        "openai_api_key": _secret_key(),
         "openai_model": env.get("openai_model") or config.llm_openai_model,
     }
 

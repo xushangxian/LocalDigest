@@ -36,3 +36,4 @@ build/
 Thumbs.db
 # 上游文档镜像（本机下载，勿入库）
 .evolve_docs/
+data/secrets/

@@ -2475,6 +2475,9 @@ class Backend(QObject):
     def testLlm(self, kind: str, ollama_endpoint: str, ollama_model: str,  # noqa: N802
                 openai_endpoint: str, openai_model: str, openai_key: str) -> None:
         """用表单当前值测试连接（不要求先保存），线程池里跑。"""
+        from localdigest import secret_store
+        if (openai_key or "").strip() == secret_store.MASKED:
+            openai_key = secret_store.load_api_key()
 
         def job():
             try:
@@ -2524,8 +2527,12 @@ class Backend(QObject):
             "ollama_model": (ollama_model or "").strip(),
             "openai_endpoint": (openai_endpoint or "").strip(),
             "openai_model": (openai_model or "").strip(),
-            "openai_api_key": (openai_key or "").strip(),
         }})
+        # Key 不进 settings.json：真实值写 DPAPI；掩码占位符表示「未修改」。
+        from localdigest import secret_store
+        key = (openai_key or "").strip()
+        if key and key != secret_store.MASKED:
+            secret_store.save_api_key(key)
         self._settings["llm"] = dict(self._facade.llm_config() or {})
         self.settingsSaved.emit(True, "AI 配置已保存")
         return True
