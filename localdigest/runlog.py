@@ -17,6 +17,8 @@ from pathlib import Path
 from localdigest.config import config
 
 MAX_LINES = 2000
+MAX_BYTES = 10 * 1024 * 1024   # single-file cap (analysis.log once reached 6.8MB)
+BACKUP_COUNT = 5
 
 _lines: deque[tuple[int, str]] = deque(maxlen=MAX_LINES)
 _seq = 0
@@ -29,6 +31,26 @@ def _log_path() -> Path:
 
 def _topic_path(topic: str) -> Path:
     return Path(config.log_dir) / f"{topic}.log"
+
+
+def _append(stamped: str, topic: str | None) -> None:
+    """Rotate-by-size append; write failures never affect business."""
+    path = _topic_path(topic) if topic else _log_path()
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        incoming = len(stamped.encode("utf-8"))
+        if path.exists() and path.stat().st_size + incoming > MAX_BYTES:
+            for i in range(BACKUP_COUNT - 1, 0, -1):
+                src, dst = Path(str(path) + f".{i}"), Path(str(path) + f".{i + 1}")
+                if src.exists():
+                    if dst.exists():
+                        dst.unlink()
+                    src.rename(dst)
+            path.rename(str(path) + ".1")
+        with path.open("a", encoding="utf-8") as f:
+            f.write(stamped)
+    except OSError:
+        pass
 
 
 def log(message: str, level: str = "INFO", topic: str | None = None) -> None:
@@ -45,16 +67,9 @@ def log(message: str, level: str = "INFO", topic: str | None = None) -> None:
         _seq += 1
         _lines.append((_seq, line))
     stamped = now.strftime("%Y-%m-%d ") + line + "\n"
-    targets = [_log_path()]
+    _append(stamped, None)
     if topic:
-        targets.append(_topic_path(topic))
-    for p in targets:
-        try:
-            p.parent.mkdir(parents=True, exist_ok=True)
-            with p.open("a", encoding="utf-8") as f:
-                f.write(stamped)
-        except OSError:
-            pass
+        _append(stamped, topic)
 
 
 def warn(message: str, topic: str | None = None) -> None:
@@ -74,13 +89,7 @@ def detail(content: str, topic: str) -> None:
     写入失败同样不影响业务。
     """
     stamped = datetime.now().strftime("%Y-%m-%d %H:%M:%S") + " " + content.rstrip() + "\n"
-    try:
-        p = _topic_path(topic)
-        p.parent.mkdir(parents=True, exist_ok=True)
-        with p.open("a", encoding="utf-8") as f:
-            f.write(stamped)
-    except OSError:
-        pass
+    _append(stamped, topic)
 
 
 def progress(topic: str, emit=None):
