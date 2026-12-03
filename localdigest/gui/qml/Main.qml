@@ -410,7 +410,17 @@ Item {
 
                     Component {
                         id: todosComponent
-                        TodosView { bridge: root.bridge }
+                        TodosView {
+                            bridge: root.bridge
+                            onOpenMonitorSettings: {
+                                root.selectPage(5)
+                                Qt.callLater(function () {
+                                    var page = root.pageItem(5)
+                                    if (page && typeof page.selectSettingsSection === "function")
+                                        page.selectSettingsSection(1)
+                                })
+                            }
+                        }
                     }
                     Component {
                         id: calendarComponent

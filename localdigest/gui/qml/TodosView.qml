@@ -8,6 +8,7 @@ Item {
     id: root
 
     property var bridge
+    signal openMonitorSettings()
     property string pendingSearch: ""
     property int pendingDeleteRow: -1
     property string pendingDeleteTitle: ""
@@ -271,6 +272,7 @@ Item {
     // ------------------------------------------------------------ 空状态文案
     function emptyKind() {
         if (!root.bridge) return "loading"
+        if (root.bridge.monitorScopeEmpty) return "scope"
         if (root.bridge.todoSearch !== "") return "search"
         if (root.bridge.todoView === "done") return "done"
         if (root.bridge.todoView === "active") return "active"
@@ -279,6 +281,7 @@ Item {
 
     function emptyTitle() {
         switch (emptyKind()) {
+        case "scope": return "还没有选择要监听的会话"
         case "search": return "没有找到匹配的任务"
         case "done": return "还没有已完成的任务"
         case "active": return "篓子还空着，等消息游进来～"
@@ -289,6 +292,7 @@ Item {
 
     function emptyDescription() {
         switch (emptyKind()) {
+        case "scope": return "勾选会话并保存后，才会开始抽取待办。"
         case "search": return "换个关键词，或清除搜索条件。"
         case "done": return "完成任务后会出现在这里。"
         case "active": return "新建一个任务，或切到「全部」查看历史。"
@@ -299,6 +303,7 @@ Item {
 
     function emptyActionText() {
         switch (emptyKind()) {
+        case "scope": return "去勾选会话"
         case "search": return "清除搜索"
         case "done": return "查看进行中"
         case "active": return "新建任务"
@@ -310,7 +315,9 @@ Item {
     function handleEmptyAction() {
         if (!root.bridge) return
         var kind = emptyKind()
-        if (kind === "search") {
+        if (kind === "scope") {
+            root.openMonitorSettings()
+        } else if (kind === "search") {
             searchBox.text = ""
             root.pendingSearch = ""
             root.bridge.applyTodosFilter(root.bridge.todoView, "")

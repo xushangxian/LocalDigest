@@ -1250,6 +1250,7 @@ class Backend(QObject):
     runlogSearchChanged = Signal()
     runlogLevelChanged = Signal()
     peersChanged = Signal()
+    monitorScopeChanged = Signal()
     decryptProgress = Signal(str)
     decryptFinished = Signal(dict)
     # 单平台取钥解密：进度/完成携带平台标识（qq / wechat / dingtalk）
@@ -1271,6 +1272,7 @@ class Backend(QObject):
         self._approvals = ApprovalsModel(self)
         self._peers = PeersModel(self)
         self._peers_sig = None  # refreshPeers 内容签名：未变则跳过模型重建
+        self._monitor_scope_empty = False  # 首启引导：监听范围为空（缓存，不在 getter 里读配置）
         self._runlog = RunlogModel(self)
         # 默认「全部」：筛选栏里必须有一个被选中的项，否则启动时五个按钮
         # 全是未选中态，用户会以为按钮失效。已完成任务由分组排到最后。
@@ -1385,6 +1387,11 @@ class Backend(QObject):
     def showLowRelevance(self) -> bool:  # noqa: N802
         """P0-13：是否显示「低相关」审批项（默认关闭）。"""
         return self._show_low_relevance
+
+    @Property(bool, notify=monitorScopeChanged)
+    def monitorScopeEmpty(self) -> bool:  # noqa: N802
+        """没有可监听会话，或尚未勾选任何会话（首启引导用）。"""
+        return self._monitor_scope_empty
 
     @Property(bool, notify=settingsSaved)
     def forceAllLlm(self) -> bool:  # noqa: N802
@@ -2906,6 +2913,13 @@ class Backend(QObject):
         self._calendar_day_model.set_rows(rows)
 
     # ---------------------------------------------------------- 会话 / 监听
+    def _update_monitor_scope(self, peers, monitored) -> None:
+        """缓存首启空态；getter 不读配置，避免 effective_peers 的迁移副作用。"""
+        empty = (not peers) or (not monitored)
+        if empty != self._monitor_scope_empty:
+            self._monitor_scope_empty = empty
+            self.monitorScopeChanged.emit()
+
     @Slot()
     def refreshPeers(self) -> None:  # noqa: N802
         peers = self._facade.list_peers()
@@ -2920,6 +2934,8 @@ class Backend(QObject):
         except (AttributeError, Exception):  # 兼容未提供该接口的 fake facade
             identities = {}
         monitored = self._facade.monitor_peers()
+        # 即使下面的模型签名去重命中，也要刷新首启引导状态。
+        self._update_monitor_scope(peers, monitored)
         # 内容签名去重：切页/重复刷新时若会话与配置都没变，跳过 set_peers。
         # beginResetModel 会重建全部 ListView 委托，是切页卡顿的另一半来源。
         sig = json.dumps({
@@ -2964,6 +2980,7 @@ class Backend(QObject):
         self._facade.save_monitor_peers(keys, self._facade.monitor_start_time())
         self._persist_peer_ranges()
         self._persist_peer_identities()
+        self.refreshPeers()  # 保存后立刻刷新首启引导状态
         self.toast.emit(f"监听范围已保存（{len(keys)} 个会话）")
         return True
 
@@ -2991,6 +3008,7 @@ class Backend(QObject):
         self._facade.set_active_account(platform, key or None)
         self.refreshTodos()
         self.refreshApprovals()
+        self.refreshPeers()  # 换号后会话/监听范围随之变化
 
     @Slot()
     def decryptCurrentAccount(self) -> None:  # noqa: N802
