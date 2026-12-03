@@ -78,8 +78,11 @@ def write_version(version: str) -> None:
     if not re.fullmatch(r"\d+\.\d+\.\d+", version):
         raise SystemExit(f"版本号格式应为 X.Y.Z，收到：{version}")
 
-    old = read_version()  # 必须在写回前取旧值
     init_text = INIT.read_text(encoding="utf-8")
+    # 旧值必须从磁盘文件读：升级后模块常量可能已是新版本，
+    # 用它去替换 .iss 注释/路径里的旧串会漏改（测试与安装包都会受影响）。
+    old_match = re.search(r'^__version__\s*=\s*["\']([^"\']+)["\']', init_text, flags=re.M)
+    old = old_match.group(1) if old_match else read_version()
     init_text = re.sub(r'^__version__\s*=\s*["\'][^"\']+["\']',
                        f'__version__ = "{version}"', init_text, count=1, flags=re.M)
     INIT.write_text(init_text, encoding="utf-8")
