@@ -24,3 +24,14 @@ def get_account() -> str:
 def account_prefix(separator: str = "|") -> str:
     """哈希输入的前缀；空账号时返回空串（单账号旧行为）。"""
     return f"{_account}{separator}" if _account else ""
+
+
+def restore_after_pipeline(prev: str, pipeline_account: str) -> None:
+    """采集收尾时恢复账号；若在采集期间被 GUI 切号，则保留外部的新值。
+
+    采集线程会按 QQ / 微信 / 钉钉分段临时切换账号，结束时若无条件写回进入前的
+    ``prev``，会把用户在这期间切换的账号覆盖掉，造成待办/台账串号。
+    """
+    global _account
+    if _account == pipeline_account:
+        _account = prev or ""

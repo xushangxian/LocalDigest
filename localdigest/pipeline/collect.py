@@ -461,9 +461,12 @@ def collect_once(source: MessageSource, ledger: Ledger, judge: Judge,
         for k, v in dt_names.items():
             names.setdefault("dt:" + k, v)
 
-    from localdigest.account_context import get_account, set_account
+    from localdigest.account_context import get_account, restore_after_pipeline, set_account
 
     prev_account = get_account()
+    # 记录本轮最后一次由采集设置的账号；收尾时只有它仍生效才恢复 prev，
+    # 否则说明 GUI 在采集期间切了号，必须保留外部新值。
+    _pipeline_account = [qq_account]
     set_account(qq_account)          # 台账/待办连接在 record() 时即绑定账号
     conn = todo_repo.connection()
     try:
@@ -731,6 +734,7 @@ def collect_once(source: MessageSource, ledger: Ledger, judge: Judge,
             for msg, gname, account in pending:
                 by_account.setdefault(account, []).append((msg, gname))
             for account, items in by_account.items():
+                _pipeline_account[0] = account
                 set_account(account)  # 不变量 2：写库/台账绑定正确账号
                 msgs = [m for m, _ in items]
                 gmap = {m.msg_id: g for m, g in items}
@@ -843,6 +847,7 @@ def collect_once(source: MessageSource, ledger: Ledger, judge: Judge,
         # 仍做左闭右开二次过滤，二者用同一个 min_time，边界一致。
         wx_msgs = _call_source("wechat_messages", min_time=min_time)
         if wx_msgs is not None:
+            _pipeline_account[0] = wechat_account
             set_account(wechat_account)
             wx_allowed = {p for p in only_peers if str(p).startswith("wx:")}
             wx_filter = {"peer": 0, "time": 0}
@@ -868,6 +873,7 @@ def collect_once(source: MessageSource, ledger: Ledger, judge: Judge,
         # ---- 钉钉（可选方法，老 Fake source 没有则跳过）----
         dt_msgs = _call_source("dingtalk_messages")
         if dt_msgs is not None:
+            _pipeline_account[0] = dingtalk_account
             set_account(dingtalk_account)
             dt_allowed = {p for p in only_peers if str(p).startswith("dt:")}
             dt_filter = {"peer": 0, "time": 0}
@@ -893,7 +899,7 @@ def collect_once(source: MessageSource, ledger: Ledger, judge: Judge,
         # 批量模式：三段扫描收集完毕后统一分簇判定（逐条模式 pending 为空，无副作用）
         flush_pending()
     finally:
-        set_account(prev_account)
+        restore_after_pipeline(prev_account, _pipeline_account[0])
         # 不在这里关闭台账/待办库：调用方可能复用同一对象（旧实现里 store 由
         # worker 关闭、todo 连接由 run_pipeline 关闭）。生命周期归调用方。
         if close_resources:

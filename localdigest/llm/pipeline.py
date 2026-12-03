@@ -1730,6 +1730,7 @@ def run_pipeline(msg_db_path: str | Path,
         for k, v in wechat_names.items():
             group_names.setdefault("wx:" + k, v)  # 微信 peer 带 wx: 前缀
     from localdigest.core.messages import get_account, set_account
+    from localdigest.account_context import restore_after_pipeline
     from localdigest import runlog
 
     prompt_tpl = prompts.effective_prompt()
@@ -1775,6 +1776,7 @@ def run_pipeline(msg_db_path: str | Path,
             apply_notices(todo_conn, msg, notices, gname, auto_approve)
             store.mark_analyzed(msg)
 
+        _pipeline_account = [qq_account]
         set_account(qq_account)
         result = scan_once(msg_db_path, store, handler,
                            only_peers=only_peers, min_time=min_time)
@@ -1784,6 +1786,7 @@ def run_pipeline(msg_db_path: str | Path,
         # 微信扫描：从明文库遍历文本消息，同一 handler 判定
         if wechat_msg_db and Path(wechat_msg_db).exists():
             from localdigest.core.wechat_messages import iter_wechat_messages
+            _pipeline_account[0] = wechat_account
             set_account(wechat_account)
             # P0-18：min_time 下推到仓储层；Python 层再过滤一次保证兼容/幂等。
             wm = iter_wechat_messages(wechat_msg_db, min_time=min_time)
@@ -1801,5 +1804,5 @@ def run_pipeline(msg_db_path: str | Path,
                 last_msg_id=max(result.last_msg_id, r2.last_msg_id))
         return result
     finally:
-        set_account(prev_account)
+        restore_after_pipeline(prev_account, _pipeline_account[0])
         todo_conn.close()

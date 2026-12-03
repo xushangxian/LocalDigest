@@ -371,8 +371,13 @@ class LocalFacade:
         return accounts.active_key(platform)
 
     def set_active_account(self, platform, key):
-        from localdigest import accounts
+        from localdigest import account_context, accounts
         accounts.set_active(platform, key)
+        # GUI 切号是唯一的账号切换入口：同步采集上下文，避免待办/台账仍按旧账号
+        # 计算 message_key。set_active 可能因 key 不在注册表而清除激活标记，
+        # 因此这里读回实际生效值而不是直接用入参。
+        effective = accounts.active_key(platform, refresh=False) or ""
+        account_context.set_account(effective)
 
     def monitor_peers(self):
         from localdigest import settings
