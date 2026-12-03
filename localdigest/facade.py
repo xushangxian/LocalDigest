@@ -515,8 +515,12 @@ class LocalFacade:
         return refresh_all_and_scan()
 
     def subscription_url(self):
+        from urllib.parse import urlencode
+
         from localdigest.config import config
-        return config.subscription_base_url() + "/calendar.ics"
+        base = config.subscription_base_url() + "/calendar.ics"
+        # token 走 query：空值时 URL 与旧版完全一致（兼容现有订阅与 endswith 断言）。
+        return base + "?" + urlencode({"token": config.token}) if config.token else base
 
     def ensure_dirs(self):
         from localdigest.config import config
