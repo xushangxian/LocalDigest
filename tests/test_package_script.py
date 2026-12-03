@@ -23,14 +23,17 @@ def test_version_format_rejected(tmp_path: Path, monkeypatch: pytest.MonkeyPatch
         pkg.write_version("v1.2")
 
 
-def test_write_version_rewrites_both_files(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_write_version_rewrites_all_three_files(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     ini = tmp_path / "__init__.py"
     ini.write_text('"""doc"""\n__version__ = "0.3.4"\n', encoding="utf-8")
     iss = tmp_path / "x.iss"
     iss.write_text('#define MyAppVersion "0.3.4"\n#define MyBuildDir "..\\dist\\LocalDigest_20261129_v0.3.4"\n',
                    encoding="utf-8")
+    proj = tmp_path / "pyproject.toml"
+    proj.write_text('[project]\nversion = "0.3.4"\n', encoding="utf-8")
     monkeypatch.setattr(pkg, "INIT", ini)
     monkeypatch.setattr(pkg, "ISS", iss)
+    monkeypatch.setattr(pkg, "PYPROJECT", proj)
 
     pkg.write_version("0.3.5")
 
@@ -39,6 +42,7 @@ def test_write_version_rewrites_both_files(tmp_path: Path, monkeypatch: pytest.M
     assert '#define MyAppVersion "0.3.5"' in iss_text
     assert "LocalDigest_20261129_v0.3.5" in iss_text
     assert "0.3.4" not in iss_text
+    assert 'version = "0.3.5"' in proj.read_text(encoding="utf-8")
 
 
 def test_accept_reports_missing_artifact(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

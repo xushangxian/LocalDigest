@@ -43,6 +43,7 @@ from localdigest.buildinfo import build_info_text, release_name  # noqa: E402
 PY = sys.executable
 ISS = ROOT / "tools" / "installer" / "LocalDigest.iss"
 INIT = ROOT / "localdigest" / "__init__.py"
+PYPROJECT = ROOT / "pyproject.toml"
 BUILD_SCRIPT = ROOT / "tools" / "build_release.py"
 
 # 验收时必须在 PYZ 内的关键模块（本轮改动 + 低内存链路 + 解密依赖）
@@ -89,7 +90,12 @@ def write_version(version: str) -> None:
     if old and old != version:
         iss_text = iss_text.replace(old, version)
     ISS.write_text(iss_text, encoding="utf-8")
-    print(f"  版本已回写：{old} → {version}（{INIT.name} / {ISS.name}）")
+
+    py_text = PYPROJECT.read_text(encoding="utf-8")
+    py_text = re.sub(r'(?m)^version\s*=\s*"[^"]+"',
+                     f'version = "{version}"', py_text, count=1)
+    PYPROJECT.write_text(py_text, encoding="utf-8")
+    print(f"  版本已回写：{old} → {version}（{INIT.name} / {ISS.name} / {PYPROJECT.name}）")
 
 
 def check_env() -> None:
