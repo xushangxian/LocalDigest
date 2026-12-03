@@ -27,8 +27,56 @@ from PySide6.QtWidgets import QApplication, QMenu, QSystemTrayIcon
 from localdigest.facade import LocalFacade
 
 
-def _spawn(target) -> None:
-    threading.Thread(target=target, daemon=True).start()
+def _spawn(target, *, name: str = "") -> None:
+    """后台线程统一入口：异常必须落日志，不能在 console=False 的打包版里静默消失。"""
+
+    def _runner() -> None:
+        try:
+            target()
+        except Exception as e:  # noqa: BLE001 —— 线程异常无处冒泡，只能记日志
+            try:
+                from localdigest import runlog
+
+                runlog.error(f"后台线程异常{(' ' + name) if name else ''}："
+                             f"{type(e).__name__}: {e}")
+            except Exception:  # noqa: BLE001
+                pass
+
+    threading.Thread(target=_runner, daemon=True).start()
+
+
+def _mask_url(url: str) -> str:
+    """订阅 URL 写日志前把 token 参数掩码，避免凭据进日志文件。"""
+    from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+
+    parts = urlsplit(url)
+    if not parts.query:
+        return url
+    query = [(key, "***" if key.lower() == "token" else value)
+             for key, value in parse_qsl(parts.query, keep_blank_values=True)]
+    return urlunsplit((parts.scheme, parts.netloc, parts.path,
+                       urlencode(query, safe="*"), parts.fragment))
+
+
+def _probe_calendar(host: str, port: int, on_ok, on_error, *,
+                    attempts: int = 20, interval: float = 0.1,
+                    connector=None) -> bool:
+    """等待日历端口真正可连接后才报「已启动」；失败必须显式报错。"""
+    import socket
+    import time
+
+    connector = connector or socket.create_connection
+    probe_host = "127.0.0.1" if host in ("0.0.0.0", "::", "") else host
+    for _ in range(max(1, attempts)):
+        try:
+            with connector((probe_host, port), timeout=0.15):
+                on_ok()
+                return True
+        except OSError:
+            if interval:
+                time.sleep(interval)
+    on_error()
+    return False
 
 
 def _make_tray(win, facade, app, icon) -> QSystemTrayIcon:
@@ -101,10 +149,26 @@ def main() -> int:
     facade.log_session_header()
 
     facade.start_background()
+    from localdigest import runlog
     from localdigest.web.calendar_only import app as _cal_app
-    _spawn(lambda: uvicorn.run(_cal_app, host=facade.host(), port=facade.port(),
-                               log_level="warning"))
-    facade.log(f"日历订阅服务已启动：{facade.subscription_url()}")
+
+    # 显式 Server + 异常落日志：旧的 uvicorn.run 在 daemon 线程里失败时
+    # console=False 的打包版完全不可见，日志却无条件写「已启动」。
+    _cal_server = uvicorn.Server(uvicorn.Config(
+        _cal_app, host=facade.host(), port=facade.port(),
+        log_level="warning", access_log=False))
+    _cal_server.install_signal_handlers = lambda: None  # 非主线程不能注册信号
+    _spawn(_cal_server.run, name="日历订阅服务")
+
+    def _calendar_ready() -> None:
+        facade.log(f"日历订阅服务已启动：{_mask_url(facade.subscription_url())}")
+
+    def _calendar_failed() -> None:
+        runlog.error("日历订阅服务不可用：端口未监听，手机日历订阅将失败")
+
+    _spawn(lambda: _probe_calendar(facade.host(), facade.port(),
+                                   _calendar_ready, _calendar_failed),
+           name="日历订阅探测")
 
     legacy = "--legacy-widgets" in sys.argv
     if legacy:
