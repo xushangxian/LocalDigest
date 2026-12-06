@@ -27,6 +27,20 @@ from PySide6.QtWidgets import QApplication, QMenu, QSystemTrayIcon
 from localdigest.facade import LocalFacade
 
 
+def _ensure_std_streams() -> None:
+    """窗口模式（PyInstaller console=False）下 stdout/stderr 是 None。
+
+    uvicorn 的 DefaultFormatter 会直接调用 ``sys.stdout.isatty()``，中文
+    Windows 打包版因此启动即崩（v0.3.5 实测 ValueError: Unable to configure
+    formatter 'default'）。在构造 uvicorn.Config 之前把空流指向 devnull，
+    第三方库对标准流的常规假设就不会再把 GUI 带崩。
+    """
+    if sys.stdout is None:
+        sys.stdout = open(os.devnull, "w", encoding="utf-8")
+    if sys.stderr is None:
+        sys.stderr = open(os.devnull, "w", encoding="utf-8")
+
+
 def _spawn(target, *, name: str = "") -> None:
     """后台线程统一入口：异常必须落日志，不能在 console=False 的打包版里静默消失。"""
 
@@ -79,6 +93,16 @@ def _probe_calendar(host: str, port: int, on_ok, on_error, *,
     return False
 
 
+def _make_calendar_server(app, facade) -> "uvicorn.Server":
+    """构造订阅服务；显式关掉 ANSI 颜色，避免窗口模式探测 isatty 崩溃。"""
+    config = uvicorn.Config(
+        app, host=facade.host(), port=facade.port(),
+        log_level="warning", access_log=False, use_colors=False)
+    server = uvicorn.Server(config)
+    server.install_signal_handlers = lambda: None  # 非主线程不能注册信号
+    return server
+
+
 def _make_tray(win, facade, app, icon) -> QSystemTrayIcon:
     tray = QSystemTrayIcon(icon, app)
     tray.setToolTip("LocalDigest")
@@ -104,6 +128,10 @@ def _make_tray(win, facade, app, icon) -> QSystemTrayIcon:
 
 
 def main() -> int:
+    # 必须先兜底标准流：uvicorn.Config 在下面构造时会配置 formatter，
+    # console=False 下 stdout=None 会直接让整个 GUI 启动失败。
+    _ensure_std_streams()
+
     # Windows 任务栏按 AppUserModelID 分组：源码用 python.exe 启动时若不显式
     # 声明，任务栏会显示 python 图标而不是窗口的品牌图标。必须在 QApplication
     # 创建前调用（Qt 文档要求），否则设置无效。
@@ -154,10 +182,7 @@ def main() -> int:
 
     # 显式 Server + 异常落日志：旧的 uvicorn.run 在 daemon 线程里失败时
     # console=False 的打包版完全不可见，日志却无条件写「已启动」。
-    _cal_server = uvicorn.Server(uvicorn.Config(
-        _cal_app, host=facade.host(), port=facade.port(),
-        log_level="warning", access_log=False))
-    _cal_server.install_signal_handlers = lambda: None  # 非主线程不能注册信号
+    _cal_server = _make_calendar_server(_cal_app, facade)
     _spawn(_cal_server.run, name="日历订阅服务")
 
     def _calendar_ready() -> None:
