@@ -16,6 +16,13 @@
      从源头跳过 uvicorn 的 `isatty()` 探测，且不改变订阅服务地址/端口/探测逻辑。
 - 验证：新增 `tests/test_calendar_windowed_boot.py` 3 项（模拟 stdout/stderr=None、
   Config 构造、颜色参数生效）；全量 **288 passed**。
+- 真实窗口模式验证：用 `.venv/Scripts/pythonw.exe`（无控制台，`sys.stdout/stderr=None`）
+  启动入口，并把 `LOCALDIGEST_DATA_DIR`/`LOCALDIGEST_LOG_DIR` 指向临时目录，
+  不触碰真实数据：进程正常进入 QML 界面，日志出现「日历订阅服务已启动」
+  （由端口探测成功后写出，token 已掩码），无 traceback；
+  `curl` 实测无 token=401、错 token=401、正确 token=200（265 字节）。
+  唯一 ERROR 是隔离数据目录没有 QQ 密钥，与本修复无关。
+  验证实例已退出，8766 端口已释放。
 - 兼容：只影响启动阶段的标准流兜底与 uvicorn 日志颜色；判定链、数据库、订阅鉴权均未改动。
 - 产物：`dist/LocalDigest_20261206_v0.3.6/`（重新打包，验收报告见目录内 `ACCEPTANCE.txt`）。端口/鉴权复核步骤同下节，把路径换成 v0.3.6 产物目录即可。
 
