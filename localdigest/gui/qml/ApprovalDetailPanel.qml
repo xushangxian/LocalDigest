@@ -8,6 +8,7 @@ Rectangle {
     id: panel
 
     property var record: ({})
+    property var bridge   // 通知原文里的链接交给 bridge.openUrl / copyText
     property int row: -1
     property bool hasSelection: row >= 0 && record && record.messageKey !== undefined
     property bool hasIdentityInfo: (record.identityText || "") !== ""
@@ -176,15 +177,13 @@ Rectangle {
                     font.pixelSize: Theme.fontSizeCaption
                     font.weight: Theme.fontWeightMedium
                 }
-                Text {
+                LinkText {
                     Layout.fillWidth: true
                     text: panel.record.content || ""
                     color: Theme.textMain
-                    font.family: Theme.fontFamily
-                    font.pixelSize: Theme.fontSizeBody
-                    lineHeight: Theme.lineHeightNormal
-                    wrapMode: Text.WordWrap
-                    textFormat: Text.PlainText
+                    fontPixelSize: Theme.fontSizeBody
+                    onLinkActivated: (url) => { if (panel.bridge) panel.bridge.openUrl(url) }
+                    onLinkCopied: (url) => { if (panel.bridge) panel.bridge.copyText(url) }
                 }
 
                 Text {

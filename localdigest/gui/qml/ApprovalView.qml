@@ -188,6 +188,7 @@ Item {
                 Layout.preferredWidth: Math.max(300, Math.min(420, root.width * 0.46))
                 row: root.selectedRow
                 record: root.selectedRecord
+                bridge: root.bridge
                 onApproveRequested: (row, title) => root.approveRow(row, title)
                 onRejectRequested: (row) => root.rejectRow(row)
             }

@@ -190,17 +190,16 @@ Item {
                         font.pixelSize: Theme.fontSizeAux
                         elide: Text.ElideRight
                     }
-                    Text {
+                    LinkText {
                         visible: !!modelData.source_text
                         width: parent.width
                         text: modelData.source_text || ""
                         color: Theme.faint
-                        font.family: Theme.fontFamily
-                        font.pixelSize: Theme.fontSizeAux
-                        wrapMode: Text.WordWrap
+                        fontPixelSize: Theme.fontSizeAux
                         maximumLineCount: 2
                         elide: Text.ElideRight
-                        textFormat: Text.PlainText
+                        onLinkActivated: (url) => { if (sheet.bridge) sheet.bridge.openUrl(url) }
+                        onLinkCopied: (url) => { if (sheet.bridge) sheet.bridge.copyText(url) }
                     }
                 }
             }

@@ -280,15 +280,16 @@ Item {
                     onLinkActivated: (url) => { if (card.bridge) card.bridge.openUrl(url) }
                     onLinkCopied: (url) => { if (card.bridge) card.bridge.copyText(url) }
                 }
-                Text {
+                // 原文里的报名/表单链接同样渲染成可点击超链接：单击用默认
+                // 浏览器打开，右键复制；不再需要手动选中粘贴。
+                LinkText {
                     visible: card.sourceText !== ""
                     width: parent.width
                     text: "原文  " + card.sourceSender + "：" + card.sourceText
                     color: Theme.faint
-                    font.family: Theme.fontFamily
-                    font.pixelSize: Theme.fontSizeSmall
-                    wrapMode: Text.WordWrap
-                    textFormat: Text.PlainText
+                    fontPixelSize: Theme.fontSizeSmall
+                    onLinkActivated: (url) => { if (card.bridge) card.bridge.openUrl(url) }
+                    onLinkCopied: (url) => { if (card.bridge) card.bridge.copyText(url) }
                 }
                 Text {
                     visible: card.sourceGroup !== ""
