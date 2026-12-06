@@ -2,18 +2,18 @@
 ; 阶段 13：在便携目录版之外，提供带安装向导/桌面快捷方式/卸载入口的安装包。
 ;
 ; 用法：
-;   1. 先跑 .venv/Scripts/python.exe tools/build_release.py --version 0.3.5
-;      得到 dist/LocalDigest_<日期>_v0.3.5/（exe + _internal/ + models/）
+;   1. 先跑 .venv/Scripts/python.exe tools/build_release.py --version 0.3.6
+;      得到 dist/LocalDigest_<日期>_v0.3.6/（exe + _internal/ + models/）
 ;   2. 用 Inno Setup 6 编译本脚本（Unicode 版）；
 ;      若产物目录名不同，改下面的 MyBuildDir。
-;   3. 输出 dist/installer/LocalDigest_v0.3.5_Setup.exe
+;   3. 输出 dist/installer/LocalDigest_v0.3.6_Setup.exe
 
 #define MyAppName "LocalDigest"
-#define MyAppVersion "0.3.5"
+#define MyAppVersion "0.3.6"
 #define MyAppPublisher "LocalDigest"
 #define MyAppExeName "LocalDigest.exe"
 ; 产物目录：build_release.py 按日期命名，按实际情况修改
-#define MyBuildDir "..\..\dist\LocalDigest_20261129_v0.3.5"
+#define MyBuildDir "..\..\dist\LocalDigest_20261129_v0.3.6"
 
 [Setup]
 AppId={{8F3C1A72-5B49-4E2D-9A6F-1C7D0E8B4A31}

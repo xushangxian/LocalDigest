@@ -1,2 +1,2 @@
 """LocalDigest —— 本地 IM 通知摘要与日程管理"""
-__version__ = "0.3.5"
+__version__ = "0.3.6"

@@ -1,5 +1,24 @@
 # LocalDigest 变更说明
 
+## v0.3.6 — 修复打包版启动崩溃（2026-12-06）
+
+> **v0.3.5 产物请勿使用**：启动即报 `ValueError: Unable to configure formatter 'default'`。v0.3.6 为本修复版。
+
+- 现象：`run_localdigest.py` → `gui/app.py:157` 构造 `uvicorn.Config` 时崩溃，
+  `uvicorn.logging.DefaultFormatter.__init__` 调用 `sys.stdout.isatty()` 抛
+  `AttributeError: 'NoneType' object has no attribute 'isatty'`。
+- 根因：PyInstaller `console=False` 的窗口模式下 `sys.stdout`/`sys.stderr` 为 `None`；
+  v0.3.4 把 Config 构造放在 daemon 线程里，异常被线程吞掉（表现为「日志假启动、端口无监听」）；
+  v0.3.5 将构造移到主线程后，这个长期潜伏的问题终于冒泡，导致 GUI 完全起不来。
+- 修复（双保险）：
+  1. `gui/app.py:_ensure_std_streams()` 在 `main()` 最开头把空的标准流指向 `os.devnull`；
+  2. 抽出 `_make_calendar_server()`，构造 Config 时显式 `use_colors=False`，
+     从源头跳过 uvicorn 的 `isatty()` 探测，且不改变订阅服务地址/端口/探测逻辑。
+- 验证：新增 `tests/test_calendar_windowed_boot.py` 3 项（模拟 stdout/stderr=None、
+  Config 构造、颜色参数生效）；全量 **288 passed**。
+- 兼容：只影响启动阶段的标准流兜底与 uvicorn 日志颜色；判定链、数据库、订阅鉴权均未改动。
+- 产物：`dist/LocalDigest_20261203_v0.3.6/`（重新打包，验收报告见目录内 `ACCEPTANCE.txt`）。端口/鉴权复核步骤同下节，把路径换成 v0.3.6 产物目录即可。
+
 ## v0.3.5 — 体验加固与可靠性修复（2026-12-03）
 
 - 分支：`fix/experience-hardening`
