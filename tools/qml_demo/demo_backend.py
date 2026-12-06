@@ -106,7 +106,7 @@ class FakeFacade:
         return "qq:10086" if platform == "qq" else "wx:g1"
 
     # 审批（演示数据）
-    def pending_approvals(self, limit=200):
+    def pending_approvals(self, limit=200, include_low_relevance=False):
         return list(self._pending)[:limit]
 
     def pending_count(self):
