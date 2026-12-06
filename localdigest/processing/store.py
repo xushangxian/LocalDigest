@@ -28,7 +28,8 @@ CREATE TABLE IF NOT EXISTS processed_messages (
     account      TEXT DEFAULT '',
     enrich_sig   TEXT DEFAULT '',      -- 上次成功记录时的富化能力指纹（仅媒体消息）
     fail_count   INTEGER DEFAULT 0,    -- 连续判定失败次数（指数退避用）
-    retry_after  REAL DEFAULT 0        -- 早于此 unix 时间戳不再重试
+    retry_after  REAL DEFAULT 0,       -- 早于此 unix 时间戳不再重试
+    msg_time     INTEGER DEFAULT 0     -- 消息原始发送时间（unix 秒），用于同正文跨天不判重
 );
 CREATE TABLE IF NOT EXISTS scan_progress (
     id           INTEGER PRIMARY KEY CHECK (id = 1),
@@ -38,6 +39,11 @@ CREATE TABLE IF NOT EXISTS scan_progress (
     last_scan_at TEXT NOT NULL
 );
 """
+
+
+# 同正文判重窗口：12 小时内视为重复转发；每天定时发送的相同通知相隔约 24 小时，
+# 必须放行才能每天各生成一份待办。可用 monkeypatch 在测试中调整。
+SAME_TEXT_DEDUP_WINDOW = 12 * 60 * 60
 
 
 def _now_iso() -> str:
@@ -98,6 +104,7 @@ class ProcessingStore:
             "ALTER TABLE processed_messages ADD COLUMN enrich_sig TEXT DEFAULT ''",
             "ALTER TABLE processed_messages ADD COLUMN fail_count INTEGER DEFAULT 0",
             "ALTER TABLE processed_messages ADD COLUMN retry_after REAL DEFAULT 0",
+            "ALTER TABLE processed_messages ADD COLUMN msg_time INTEGER DEFAULT 0",
         ):
             try:
                 self.conn.execute(stmt)
@@ -160,18 +167,23 @@ class ProcessingStore:
         ).fetchone()
 
         if old is None:
-            # 同账号下这段正文已经分析过（另一个 msg_id / 重复消息）→ 直接跳过
-            if ck and self.conn.execute(
+            # 同正文判重只吞「同一天内的重复转发」：定时通知每天发同样内容时，
+            # msg_time 相隔约 24h，必须放行，否则每天都被当成重复而永不建待办。
+            # 老库行 msg_time=0（无法判断时间），保守放行、不误杀新消息。
+            msg_time = int(getattr(msg, "time", 0) or 0)
+            if ck and msg_time > 0 and self.conn.execute(
                     "SELECT 1 FROM processed_messages WHERE content_key=? "
-                    "AND state='analyzed' LIMIT 1", (ck,)).fetchone():
+                    "AND state='analyzed' AND msg_time>0 "
+                    "AND ABS(msg_time-?)<=? LIMIT 1",
+                    (ck, msg_time, SAME_TEXT_DEDUP_WINDOW)).fetchone():
                 return "unchanged"
             self.conn.execute(
                 "INSERT INTO processed_messages"
                 "(message_key, table_name, peer, msg_id, content_hash, content_key, "
-                "state, observed_at, account, enrich_sig) "
-                "VALUES (?,?,?,?,?,?,'pending',?,?,?)",
+                "state, observed_at, account, enrich_sig, msg_time) "
+                "VALUES (?,?,?,?,?,?,'pending',?,?,?,?)",
                 (key, msg.table, msg.peer, msg.msg_id, ch, ck,
-                 _now_iso(), self._account(), sig),
+                 _now_iso(), self._account(), sig, msg_time),
             )
             self.conn.commit()
             return "new"

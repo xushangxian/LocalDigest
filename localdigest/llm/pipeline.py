@@ -1484,26 +1484,34 @@ def upsert_notice_todo(conn: sqlite3.Connection, op: dict) -> str:
                 return "updated"
             # 时间没变（同事件同截止）→ 当作重复
             return "skipped_dedup"
-    # 近似重复：同一账号、同一来源、同标题且同截止 → 视为同一件事。
-    # 小模型不同轮次会给出措辞不同的 note（request_hash 因此不同），只靠
-    # request_hash 去重挡不住「同一条消息反复分析出多条几乎一样的待办」。
-    # 只在「同一条源消息」内合并：不同消息即使标题相同（如两次答辩通知）也各自保留。
-    # 同一群里、同截止、(标题相同或相似) 的 AI 待办视为同一件事 → 不再重复建。
-    # 小模型每轮标题措辞会变，这里用相似度而不是严格相等。
+    # 近似重复：只在「同一条源消息」内合并措辞变体。
+    # 小模型不同轮次会给同一条消息起不同标题，需要相似度兜住；
+    # 但不同消息（例如每天定时发的一模一样的通知）必须各建一份待办，
+    # 否则「同群 + 同截止 + 相似标题」会把跨天的重复通知全并成一条。
+    src_key = op.get("source_message_key") or ""
     rows = conn.execute(
-        "SELECT title, due_at FROM todos WHERE removed=0 AND id LIKE 'agent:%' "
+        "SELECT title, due_at, source_message_key FROM todos "
+        "WHERE removed=0 AND id LIKE 'agent:%' "
         "AND account=? AND source_group=? AND IFNULL(due_at,'')=IFNULL(?,'')",
         (acct, op.get("source_group", ""), op["due_at"]),
     ).fetchall()
     new_item = {"title": op["title"], "due_at": op["due_at"]}
     for row in rows:
-        title, due = row[0], row[1]
+        other_key = row["source_message_key"] or ""
+        # 来源不同 → 不是同一条消息的措辞变体，各自保留。
+        if src_key and other_key and src_key != other_key:
+            continue
+        title, due = row["title"], row["due_at"]
         if _same_event({"title": title, "due_at": due}, new_item):
             return "skipped_dedup"
 
+    # P0-7 重构时把上面的 rh 定义一并删掉，而这里仍在用 → NameError 直接吞掉
+    # 所有正常写库（日志里的「判定/写库失败：name 'rh' is not defined」）。
+    rh = op.get("request_hash")
     if rh and conn.execute(
-            "SELECT 1 FROM todos WHERE request_hash=? AND removed=0 AND account=?",
-            (rh, acct)).fetchone():
+            "SELECT 1 FROM todos WHERE request_hash=? AND removed=0 AND account=? "
+            "AND (source_message_key=? OR IFNULL(source_message_key,'')='')",
+            (rh, acct, src_key)).fetchone():
         return "skipped_dedup"
 
     # operation_id 末尾是子通知哈希；必须整段参与 id，否则同消息的多条子通知会撞主键
