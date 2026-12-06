@@ -1,5 +1,38 @@
 # LocalDigest 变更说明
 
+## v0.3.7 — 修复写库失败与每日重复通知判重（2026-12-06）
+
+> **v0.3.6 产物也请勿使用**：AI 判定成功后写库必崩（`NameError: name 'rh' is not defined`）。v0.3.7 为本修复版。
+
+### 现象与根因
+
+- 日志里两类「判定/写库失败」：
+  1. `ConnectError: [WinError 10061] 目标计算机积极拒绝` —— **不是数据库问题**，是当时网络 AI 后端端点没启动，LLM 请求被拒。后端恢复后这类错误消失。
+  2. `NameError: name 'rh' is not defined` —— 真 bug。P0-7 重构把 `upsert_notice_todo()` 开头的
+     `rh = op.get("request_hash")` 删掉换成 `is_blocked_op()`，但函数后半段仍在用 `rh`
+     做 request_hash 去重，导致每条判定成功的待办都在写库时抛异常。
+- 用户疑问「每天定时发的一样的通知会不会被判重」：会。有两道判重都吞跨天重复：
+  - `processing/store.py` 的 `content_key = SHA256(账号|归一化正文)` 不含消息时间，
+    同账号下任意一条同正文消息已分析后，后续每天的同文通知都返回 `unchanged`；
+  - `llm/pipeline.py` 的待办层按「同群 + 同截止 + 相似标题」合并，且 `request_hash`
+    去重不区分来源消息，即使放行到写库阶段也会并成一条。
+
+### 修复
+
+1. 恢复 `rh = op.get("request_hash")`，消除写库 NameError。
+2. `processed_messages` 新增 `msg_time` 列（带老库 ALTER 迁移）；同正文判重增加
+   12 小时窗口：仅同一天内的重复转发仍判重，跨天定时通知放行；老行 `msg_time=0`
+   信息不足时保守放行、不误杀。
+3. 待办层近似重复与 request_hash 去重都按 `source_message_key` 区分来源：
+   只合并同一条源消息的措辞变体，不同消息的相同通知各建一份待办。
+
+### 验证
+
+- 新增 `tests/test_daily_repeat_dedup.py` 5 项：跨天同文放行、同日重复仍吞、
+  老库兼容、写库不再 NameError、同标题同截止不同来源各建一份。
+- 全量 **293 passed**（基线 285）。判定链其余行为、删待办即屏蔽、改期归并未改。
+- 产物：`dist/LocalDigest_20261206_v0.3.7/`。
+
 ## v0.3.6 — 修复打包版启动崩溃（2026-12-06）
 
 > **v0.3.5 产物请勿使用**：启动即报 `ValueError: Unable to configure formatter 'default'`。v0.3.6 为本修复版。
