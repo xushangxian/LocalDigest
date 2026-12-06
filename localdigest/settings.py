@@ -206,6 +206,37 @@ def get_rules_config() -> dict:
     }
 
 
+# ---------------------------------------------------------------- 判重豁免
+
+def get_dedup_config() -> dict:
+    """定时重复通知的判重豁免（settings.json 的 ``dedup`` 分组）。
+
+    ``exemptions`` 每项可填 ``peer``（群号或会话显示名）、``sender``（发送者
+    昵称/UID）、``keyword``（正文关键词）、可选 ``account``；留空的维度视为
+    通配。命中任一项时，该消息不参与「12 小时内同正文判重」，因此每天由
+    Q 群管家发出的同一条通知可以各建一份待办；其余判重（同一条消息重复
+    扫描、消息正文变更、失败退避等）完全不受影响。
+
+    最多保留 50 条，字段长度限幅，避免手工编辑设置文件时把判重整体拖垮。
+    """
+    env = load_settings().get("dedup") or {}
+    raw = env.get("exemptions") or []
+    items: list[dict] = []
+    if isinstance(raw, list):
+        for entry in raw[:50]:
+            if not isinstance(entry, dict):
+                continue
+            item = {
+                "peer": str(entry.get("peer") or "").strip()[:128],
+                "sender": str(entry.get("sender") or "").strip()[:64],
+                "keyword": str(entry.get("keyword") or "").strip()[:200],
+            }
+            if entry.get("account"):
+                item["account"] = str(entry["account"]).strip()[:128]
+            items.append(item)
+    return {"exemptions": items}
+
+
 # ---------------------------------------------------------------- P1 影子落库
 
 def get_ml_config() -> dict:

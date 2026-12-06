@@ -51,6 +51,11 @@ Item {
     property bool pendingToast: true
     property bool dueRemind: true
     property string dueMinutes: "30"
+    // 定时通知判重豁免（设置页可增删，存 settings.json 的 dedup.exemptions）
+    property var dedupExemptions: []
+    property string dedupPeer: ""
+    property string dedupSender: ""
+    property string dedupKeyword: ""
     property string bgColor: "#ffffff"
     property string accent: "#3A5D88"
     property int fontSizeValue: 12
@@ -112,6 +117,7 @@ Item {
         pendingToast = n.pending_toast !== false
         dueRemind = n.due_remind !== false
         dueMinutes = "" + (n.due_minutes || 30)
+        dedupExemptions = ((s.dedup || {}).exemptions || [])
         var l = s.llm || {}
         llmKind = (l.backend === "openai") ? "openai" : "ollama"
         ollamaEndpoint = l.ollama_endpoint || ""
@@ -1308,6 +1314,81 @@ Item {
                         onClicked: root.saveScanSettings()
                     }
                     Item { Layout.fillWidth: true }
+                }
+            }
+
+            SettingsGroup {
+                title: "定时通知判重豁免"
+                hint: "同一条通知每天发送（例如 Q 群管家每天发的晚自习请假）时，命中下面任意一条就每天各建一份待办；其余消息判重照旧。留空的项表示不限。"
+                FormField {
+                    label: "群号 / 显示名"
+                    placeholder: "如 123456 或 测试"
+                    text: root.dedupPeer
+                    onTextChanged: root.dedupPeer = text
+                }
+                FormField {
+                    label: "发送者"
+                    placeholder: "如 Q群管家"
+                    text: root.dedupSender
+                    onTextChanged: root.dedupSender = text
+                }
+                FormField {
+                    label: "正文关键词"
+                    placeholder: "如 晚自习请假"
+                    text: root.dedupKeyword
+                    onTextChanged: root.dedupKeyword = text
+                }
+                RowLayout {
+                    Layout.fillWidth: true
+                    spacing: 8
+                    PressButton {
+                        text: "添加豁免"
+                        primary: true
+                        onClicked: {
+                            if (!root.bridge) return
+                            if (root.bridge.addDedupExempt(root.dedupPeer,
+                                                           root.dedupSender,
+                                                           root.dedupKeyword)) {
+                                root.dedupPeer = ""
+                                root.dedupSender = ""
+                                root.dedupKeyword = ""
+                            }
+                        }
+                    }
+                    Text {
+                        Layout.fillWidth: true
+                        text: "三项全留空不会保存；添加后立即生效，无需重启。"
+                        color: Theme.faint
+                        font.family: Theme.fontFamily
+                        font.pixelSize: Theme.fontSizeAux
+                        wrapMode: Text.WordWrap
+                    }
+                }
+                Repeater {
+                    model: root.dedupExemptions
+                    delegate: RowLayout {
+                        required property int index
+                        required property var modelData
+                        Layout.fillWidth: true
+                        spacing: 8
+                        Text {
+                            Layout.fillWidth: true
+                            text: (modelData.peer ? "群:" + modelData.peer : "群:任意")
+                                  + "　" + (modelData.sender ? "发送者:" + modelData.sender : "发送者:任意")
+                                  + "　" + (modelData.keyword ? "含:" + modelData.keyword : "关键词:任意")
+                            color: Theme.muted
+                            font.family: Theme.fontFamily
+                            font.pixelSize: Theme.fontSizeSmall
+                            wrapMode: Text.WordWrap
+                        }
+                        PressButton {
+                            text: "删除"
+                            compact: true
+                            danger: true
+                            onClicked: if (root.bridge)
+                                           root.bridge.removeDedupExempt(index)
+                        }
+                    }
                 }
             }
                 }  // scheduleForm

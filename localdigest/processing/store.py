@@ -91,6 +91,50 @@ def content_key(msg: Message) -> str:
     return hashlib.sha256(f"{_acct()}|{text}".encode("utf-8")).hexdigest()
 
 
+def _is_dedup_exempt(msg: Message) -> bool:
+    """是否命中「定时重复通知各建一份」白名单。
+
+    只豁免「同账号、同正文、12 小时内」这一层判重；消息身份去重、内容
+    变更重判、失败退避等都不受影响。配置读取失败一律按「未豁免」处理，
+    保证设置文件损坏时退回原有安全行为。
+    """
+    try:
+        from localdigest import settings
+        items = settings.get_dedup_config().get("exemptions") or []
+    except Exception:  # noqa: BLE001 —— 配置异常不能影响判定链
+        return False
+    if not items:
+        return False
+
+    peer = str(getattr(msg, "peer", "") or "")
+    sender = str(getattr(msg, "sender_nick", "") or getattr(msg, "sender_uid", "") or "")
+    text = str(getattr(msg, "text", "") or "")
+    acct = _acct()
+    # 群名也能填：会话显示名由监听页维护，和群号一起作为 peer 候选。
+    peer_values = {peer}
+    try:
+        display = str(settings.get_peer_identity(peer).get("display") or "").strip()
+        if display:
+            peer_values.add(display)
+    except Exception:  # noqa: BLE001
+        pass
+
+    for item in items:
+        if item.get("account") and item["account"] != acct:
+            continue
+        want_peer = item.get("peer") or ""
+        if want_peer and want_peer not in peer_values:
+            continue
+        want_sender = item.get("sender") or ""
+        if want_sender and want_sender not in sender:
+            continue
+        want_keyword = item.get("keyword") or ""
+        if want_keyword and want_keyword not in text:
+            continue
+        return True
+    return False
+
+
 class ProcessingStore:
     """同步 SQLite 台账（与本项目其余模块一致，用标准 sqlite3，不引 aiosqlite）。"""
 
@@ -176,7 +220,15 @@ class ProcessingStore:
                     "AND state='analyzed' AND msg_time>0 "
                     "AND ABS(msg_time-?)<=? LIMIT 1",
                     (ck, msg_time, SAME_TEXT_DEDUP_WINDOW)).fetchone():
-                return "unchanged"
+                # 白名单命中 → 只跳过这层同正文判重（例如 Q 群管家每天发的
+                # 晚自习请假）；同一条消息本身仍按 message_key 幂等。
+                if _is_dedup_exempt(msg):
+                    from localdigest import runlog
+                    runlog.log(
+                        f"[判重豁免 msg#{msg.msg_id}] 定时通知白名单命中，"
+                        f"群={msg.peer} 发送者={msg.sender_nick or msg.sender_uid}")
+                else:
+                    return "unchanged"
             self.conn.execute(
                 "INSERT INTO processed_messages"
                 "(message_key, table_name, peer, msg_id, content_hash, content_key, "

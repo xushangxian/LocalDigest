@@ -2008,6 +2008,8 @@ class Backend(QObject):
             # P4 分类器逃生开关（settings.json 的 ml.classifier，供设置页回填）
             # getattr 兜底：FakeFacade/老 facade 无此方法时按「关闭」处理
             "classifier": dict(getattr(facade, "classifier_config", lambda: {})() or {}),
+            # 定时通知判重豁免（设置页「扫描与提醒」可增删）
+            "dedup": dict(getattr(facade, "dedup_config", lambda: {})() or {}),
             # 阶段 13：媒体富化开关与依赖可用性（供设置页三个开关回填/显示状态）
             # getattr 兜底：老版本/测试 FakeFacade 没有这两个方法时按「全关+未知」处理
             "media": dict(getattr(facade, "media_config", lambda: {})() or {}),
@@ -2294,6 +2296,46 @@ class Backend(QObject):
         }})
         self._settings["notify"] = dict(self._facade.notify_config() or {})
         self.settingsSaved.emit(True, "提醒设置已保存")
+        return True
+
+    def _dedup_items(self) -> list[dict]:  # noqa: N802
+        getter = getattr(self._facade, "dedup_config", lambda: {})
+        return list((getter() or {}).get("exemptions") or [])
+
+    @Slot(str, str, str, result=bool)
+    def addDedupExempt(self, peer: str, sender: str, keyword: str) -> bool:  # noqa: N802
+        """添加「定时通知每天各建一份」白名单；三项至少填一项。
+
+        留空的维度视为通配。设置页填群号（或会话显示名）、发送者昵称与
+        关键词，能精确豁免 Q 群管家这类机器人，而不影响其他消息判重。
+        """
+        item = {
+            "peer": str(peer or "").strip()[:128],
+            "sender": str(sender or "").strip()[:64],
+            "keyword": str(keyword or "").strip()[:200],
+        }
+        if not any(item.values()):
+            self.toast.emit("请至少填写群号、发送者或关键词中的一项")
+            return False
+        items = self._dedup_items()
+        items.append(item)
+        self._facade.update_settings({"dedup": {"exemptions": items}})
+        self._settings["dedup"] = {"exemptions": items}
+        self.settingsLoaded.emit()
+        self.settingsSaved.emit(True, "判重豁免已添加")
+        return True
+
+    @Slot(int, result=bool)
+    def removeDedupExempt(self, index: int) -> bool:  # noqa: N802
+        """按序号删除一条判重豁免。"""
+        items = self._dedup_items()
+        if index < 0 or index >= len(items):
+            return False
+        items.pop(index)
+        self._facade.update_settings({"dedup": {"exemptions": items}})
+        self._settings["dedup"] = {"exemptions": items}
+        self.settingsLoaded.emit()
+        self.settingsSaved.emit(True, "判重豁免已删除")
         return True
 
     @Slot(int, int, result=bool)
