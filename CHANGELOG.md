@@ -17,7 +17,7 @@
 - 验证：新增 `tests/test_calendar_windowed_boot.py` 3 项（模拟 stdout/stderr=None、
   Config 构造、颜色参数生效）；全量 **288 passed**。
 - 兼容：只影响启动阶段的标准流兜底与 uvicorn 日志颜色；判定链、数据库、订阅鉴权均未改动。
-- 产物：`dist/LocalDigest_20261203_v0.3.6/`（重新打包，验收报告见目录内 `ACCEPTANCE.txt`）。端口/鉴权复核步骤同下节，把路径换成 v0.3.6 产物目录即可。
+- 产物：`dist/LocalDigest_20261206_v0.3.6/`（重新打包，验收报告见目录内 `ACCEPTANCE.txt`）。端口/鉴权复核步骤同下节，把路径换成 v0.3.6 产物目录即可。
 
 ## v0.3.5 — 体验加固与可靠性修复（2026-12-03）
 
