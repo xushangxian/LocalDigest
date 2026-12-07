@@ -1,9 +1,10 @@
 pragma ComponentBehavior: Bound
 import QtQuick
 import QtQuick.Layouts
+import QtQuick.Dialogs
 
-// 运行日志：时间 / 级别 / 来源 / 正文分层显示，支持搜索、级别筛选、
-// 长行展开与复制。数据仍由 Bridge 增量追加，本页只做展示与筛选。
+// 运行日志：时间 / 级别 / 来源 / 层级 / 正文分层显示，支持搜索、级别与
+// 层级筛选、长行展开与复制。数据仍由 Bridge 增量追加，本页只做展示与筛选。
 Item {
     id: root
 
@@ -13,7 +14,24 @@ Item {
     readonly property bool filtersActive: root.bridge
                                          && (root.bridge.runlogSearch !== ""
                                              || root.bridge.runlogLevel !== ""
+                                             || root.bridge.runlogLayer !== ""
                                              || root.bridge.runlogOnlyErrors)
+
+    readonly property var layerOptions: [
+        { key: "", label: "全部层级" },
+        { key: "采集", label: "采集" },
+        { key: "富化", label: "富化" },
+        { key: "判重", label: "判重" },
+        { key: "判定", label: "判定" },
+        { key: "AI", label: "AI" },
+        { key: "审批", label: "审批" },
+        { key: "写库", label: "写库" },
+        { key: "推送", label: "推送" },
+        { key: "解密", label: "解密" },
+        { key: "账号", label: "账号" },
+        { key: "配置", label: "配置" },
+        { key: "界面", label: "界面" }
+    ]
 
     Timer {
         interval: 800
@@ -46,6 +64,7 @@ Item {
         if (!root.bridge) return
         root.bridge.setRunlogOnlyErrors(false)
         root.bridge.setRunlogLevel("")
+        root.bridge.setRunlogLayer("")
         searchBox.text = ""
         root.bridge.applyRunlogSearch("")
     }
@@ -87,6 +106,34 @@ Item {
                 variant: "ghost"
                 onClicked: if (root.bridge) root.bridge.clearRunlog()
             }
+            AppCheckbox {
+                text: "暂停刷新"
+                height: Theme.controlHeight
+                checked: root.bridge && root.bridge.runlogPaused
+                onToggled: if (root.bridge) root.bridge.setRunlogPaused(checked)
+            }
+            AppButton {
+                text: "导出日志"
+                variant: "secondary"
+                onClicked: exportDialog.open()
+            }
+            AppButton {
+                text: "日志目录"
+                variant: "ghost"
+                onClicked: if (root.bridge) root.bridge.openLogDir()
+            }
+        }
+
+        FileDialog {
+            id: exportDialog
+            title: "导出运行日志（当前筛选）"
+            fileMode: FileDialog.SaveFile
+            defaultSuffix: "log"
+            nameFilters: ["日志文件 (*.log *.txt)"]
+            // 不预填 currentFile：Qt 6.3+ 已废弃该属性，且要求指向真实存在的
+            // 文件；预填相对文件名会在启动时产生 "Cannot set ... as a selected
+            // file because it doesn't exist" 警告。defaultSuffix 仍会自动补 .log。
+            onAccepted: if (root.bridge) root.bridge.exportRunlog(String(selectedFile))
         }
 
         // ------------------------------------------------ 筛选栏
@@ -145,6 +192,18 @@ Item {
                     if (root.bridge) root.bridge.applyRunlogSearch(text)
                 }
             }
+
+            AppSelect {
+                id: layerSelect
+                objectName: "runlogLayerSelect"
+                Layout.preferredWidth: 140
+                Layout.minimumWidth: 110
+                model: root.layerOptions
+                currentKey: root.bridge ? root.bridge.runlogLayer : ""
+                onSelected: (key, label) => {
+                    if (root.bridge) root.bridge.setRunlogLayer(key)
+                }
+            }
         }
 
         // ------------------------------------------------ 日志列表
@@ -178,6 +237,7 @@ Item {
                     required property string level
                     required property string time
                     required property string source
+                    required property string stage
                     required property string message
                     required property string line
 
@@ -273,6 +333,24 @@ Item {
                             }
                         }
 
+                        Rectangle {
+                            Layout.preferredWidth: layerLabel.implicitWidth + 12
+                            Layout.preferredHeight: 18
+                            radius: Theme.radiusSmall
+                            color: Theme.surfaceHover
+                            visible: logRow.stage !== "" && logRow.stage !== "通用"
+
+                            Text {
+                                id: layerLabel
+                                anchors.centerIn: parent
+                                text: logRow.stage
+                                color: Theme.muted
+                                font.family: Theme.fontFamily
+                                font.pixelSize: 10
+                                font.weight: Theme.fontWeightMedium
+                            }
+                        }
+
                         Text {
                             id: messageText
                             Layout.fillWidth: true
@@ -346,6 +424,8 @@ Item {
                       ? ("显示 " + logList.count + " 条"
                          + (root.levelFilterText() !== ""
                             ? " · 级别 " + root.levelFilterText() : "")
+                         + (root.bridge.runlogLayer !== ""
+                            ? " · 层级 " + root.bridge.runlogLayer : "")
                          + (root.bridge.runlogSearch !== ""
                             ? " · 搜索“" + root.bridge.runlogSearch + "”" : ""))
                       : ""

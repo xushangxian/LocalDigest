@@ -1,6 +1,7 @@
 pragma ComponentBehavior: Bound
 import QtQuick
 import QtQuick.Layouts
+import QtQuick.Controls
 
 // 设置页：账号 / 监听范围 / 存储位置 / AI / 推送 / 间隔 / 提醒 / 外观 / 日历。
 // 所有读写都经 Bridge → AppFacade；解密走线程池，进度用 signal 回传。
@@ -11,6 +12,7 @@ Item {
     property var snapshot: ({})
     property string accountInfoText: ""
     property string pathStatus: ""
+    property bool sourcePathsBusy: false
     property string llmTestText: ""
     property string decryptProgressText: ""
     property string startTimeText: ""
@@ -31,24 +33,46 @@ Item {
     property string openaiModel: ""
     property string openaiKey: ""
     property bool autoApprove: false
+    property bool forceAllLlm: false
     // 阶段 13：媒体富化三个开关 + 依赖可用性（var 便于放 bool 状态）
     property bool mediaOcr: false
     property bool mediaAsr: false
     property string asrModelSize: "small"
     property bool mediaAttachment: false
+    property bool mediaWechat: false
     property var mediaAvailability: ({})
     property string wxpusher: ""
     property string serverchan: ""
     property string pushplus: ""
     property string quietStart: ""
     property string quietEnd: ""
+    property bool deadlinePush: true
+    property string pushLeadMinutes: "60"
+    property bool changePush: false
+    // 手机日历同步（连接模式：caldav 账户 / url 订阅 / ics 文件 / off）
+    property string syncMode: "caldav"
+    property bool syncEnabled: false
+    property string syncUrl: ""
+    property string syncUser: ""
+    property string syncPassword: ""
+    property string syncEventUrl: ""
+    property bool syncDownlink: true
+    property bool syncUplink: false
+    property string syncInterval: "30"
+    property string connectionTestResult: ""
+    property var calendarInfo: ({})
     property string scanInterval: "60"
     property string refreshInterval: "600"
     property bool pendingToast: true
     property bool dueRemind: true
     property string dueMinutes: "30"
+    // 定时通知判重豁免（设置页可增删，存 settings.json 的 dedup.exemptions）
+    property var dedupExemptions: []
+    property string dedupPeer: ""
+    property string dedupSender: ""
+    property string dedupKeyword: ""
     property string bgColor: "#ffffff"
-    property string accent: "#0369A1"
+    property string accent: "#3A5D88"
     property int fontSizeValue: 12
     property real opacityValue: 0.97
     property string peerSearch: ""
@@ -61,16 +85,22 @@ Item {
     property string pendingDecryptPlatform: ""
     property string decryptPlatformText: ""
 
-    // 设置页二级导航：0=账号与存储 1=监听范围 2=AI配置 3=扫描提醒 4=推送渠道 5=日历订阅
+    // 请求切到 AI 调试页：直接由 Main 的 settingsComponent 接，绕开 Python
+    // 信号中间层（Loader 懒加载偶发时序下 Python 信号收不到的兜底）。
+    signal openAiDebugRequested()
+
+    // 设置页二级导航：0=账号与存储 1=监听范围 2=AI配置 3=扫描提醒 4=推送渠道 5=日历订阅 6=外观主题
     property int settingsSection: 0
     property string peerSource: ""   // "" 全部 / "qq" / "wechat"
+    property var themeOptions: []
     readonly property var settingsSections: [
         { title: "账号与存储", hint: "账号、解密与聊天记录位置" },
         { title: "监听范围", hint: "选择要监听的会话" },
         { title: "AI 本地配置", hint: "模型、端点与提示词" },
         { title: "扫描与提醒", hint: "扫描间隔与托盘提醒" },
         { title: "推送渠道", hint: "把提醒转发到手机" },
-        { title: "日历订阅", hint: "在手机日历看截止日期" }
+        { title: "手机日历", hint: "CalDAV / URL 订阅看截止日期" },
+        { title: "外观主题", hint: "界面配色与品牌 logo" }
     ]
 
     // 导航序号 → StackLayout 物理页序号（物理顺序：账号/监听/AI/推送/扫描提醒/日历）
@@ -102,19 +132,23 @@ Item {
         pendingToast = n.pending_toast !== false
         dueRemind = n.due_remind !== false
         dueMinutes = "" + (n.due_minutes || 30)
+        dedupExemptions = ((s.dedup || {}).exemptions || [])
         var l = s.llm || {}
         llmKind = (l.backend === "openai") ? "openai" : "ollama"
         ollamaEndpoint = l.ollama_endpoint || ""
         ollamaModel = l.ollama_model || ""
         openaiEndpoint = l.openai_endpoint || ""
         openaiModel = l.openai_model || ""
-        openaiKey = l.openai_api_key || ""
+        openaiKey = l.openai_api_key ? "\u2022\u2022\u2022\u2022\u2022\u2022\u2022\u2022" : ""
         autoApprove = s.auto_approve === true
+        var cf = s.classifier || {}
+        forceAllLlm = cf.force_all_llm === true
         var md = s.media || {}
         mediaOcr = md.ocr_enabled === true
         mediaAsr = md.asr_enabled === true
         asrModelSize = md.asr_model_size || "small"
         mediaAttachment = md.attachment_enabled === true
+        mediaWechat = md.wechat_media_enabled === true
         mediaAvailability = s.media_availability || ({})
         var pu = s.push || {}
         wxpusher = pu.wxpusher_token || ""
@@ -122,11 +156,27 @@ Item {
         pushplus = pu.pushplus_token || ""
         quietStart = pu.quiet_start || ""
         quietEnd = pu.quiet_end || ""
+        deadlinePush = pu.deadline_enabled !== false
+        pushLeadMinutes = String(pu.lead_minutes || 60)
+        changePush = pu.on_change_enabled === true
+        var sy = s.sync || {}
+        syncMode = sy.mode || "caldav"
+        syncEnabled = sy.caldav_enabled === true
+        syncUrl = sy.caldav_url || ""
+        syncUser = sy.caldav_user || ""
+        syncPassword = sy.caldav_password || ""
+        syncEventUrl = sy.event_url || sy.caldav_url || ""
+        syncDownlink = sy.caldav_downlink !== false
+        syncUplink = sy.uplink === true
+        syncInterval = String(sy.poll_interval || 30)
+        refreshCalendarInfo()
         var a = s.appearance || {}
         bgColor = a.bg_color || "#ffffff"
-        accent = a.accent || "#0369A1"
+        accent = a.accent || "#3A5D88"
         fontSizeValue = a.font_size || 12
         opacityValue = a.opacity || 0.97
+        // 主题选项从 bridge 读，避免 QML 侧重复一份配色常量
+        themeOptions = bridge.themeList()
         hasStart = (s.monitor_start || "") !== ""
         startTimeText = hasStart ? s.monitor_start : ""
         pathStatus = root.pathLines(p)
@@ -215,16 +265,46 @@ Item {
         feedbackTimer.restart()
     }
 
-    // 页头「保存」：只包含共用一个保存按钮的几组（AI / 推送 / 间隔 / 提醒）。
-    // 账号、路径、监听范围各自有立即生效的按钮，不在这里；外观设置已移除但保留主题默认值。
-    function saveSharedSettings() {
+    // 各分区保存：每个需要保存的页面都有自己的按钮；页头「保存设置」
+    // 是这三个函数的并集（一键保存全部表单），两者保存的是同一份数据。
+    function saveAiSettings() {
         if (!bridge) return
         bridge.saveLlm(llmKind, ollamaEndpoint, ollamaModel,
                        openaiEndpoint, openaiModel, openaiKey)
-        bridge.savePush(wxpusher, serverchan, pushplus, quietStart, quietEnd)
+    }
+    function savePushSettings() {
+        if (!bridge) return
+        bridge.savePush(wxpusher, serverchan, pushplus, quietStart, quietEnd,
+                        deadlinePush, parseInt(pushLeadMinutes) || 60, changePush)
+    }
+    function saveSyncSettings() {
+        if (!bridge) return
+        bridge.saveSync(syncMode, syncEnabled, syncUrl, syncUser, syncPassword,
+                        syncEventUrl, syncDownlink, syncUplink,
+                        parseInt(syncInterval) || 30)
+        refreshCalendarInfo()
+    }
+    function refreshCalendarInfo() {
+        if (!bridge) return
+        var raw = bridge.calendarInfo()
+        if (!raw) return
+        try { calendarInfo = JSON.parse(raw) } catch (e) { calendarInfo = {} }
+    }
+    function testCalendarConnection() {
+        if (!bridge) return
+        connectionTestResult = bridge.testCalendarConnection(syncEventUrl || syncUrl)
+    }
+    function saveScanSettings() {
+        if (!bridge) return
         bridge.saveIntervals(parseInt(scanInterval) || 60,
                              parseInt(refreshInterval) || 600)
         bridge.saveNotify(pendingToast, dueRemind, parseInt(dueMinutes) || 30)
+    }
+    // 页头「保存设置」= 上面三组一次性全存（账号/路径/监听/外观各有自己的即时按钮）。
+    function saveSharedSettings() {
+        saveAiSettings()
+        savePushSettings()
+        saveScanSettings()
     }
 
     Component.onCompleted: if (bridge) { bridge.loadSettings(); bridge.refreshPeers() }
@@ -267,6 +347,15 @@ Item {
             decryptView.scrollToEnd()
             root.loadAccounts()
         }
+        function onSourcePathsStarted(summary) {
+            root.sourcePathsBusy = true
+            root.pathStatus = summary
+        }
+        function onSourcePathsFinished(ok, summary) {
+            root.sourcePathsBusy = false
+            root.pathStatus = summary
+            root.showFeedback(summary, ok)
+        }
         function onToast(msg) { feedback.text = msg }
     }
 
@@ -299,12 +388,9 @@ Item {
             verticalAlignment: Text.AlignVCenter
         }
 
-        AppButton {
-            objectName: "saveSharedSettingsButton"
-            text: "保存设置"
-            variant: "primary"
-            onClicked: root.saveSharedSettings()
-        }
+        // 页头「保存全部设置」按钮已按用户要求移除：
+        // AI 配置 / 推送渠道 / 扫描提醒三组现在各有本页保存按钮，
+        // 账号/路径/监听/外观本就是即时生效，无需全局保存入口。
     }
 
     // 二级导航容器：左侧分组列表 + 右侧对应页面
@@ -641,10 +727,14 @@ Item {
                 RowLayout {
                     Layout.fillWidth: true
                     PressButton {
-                        text: "保存并重新识别"
+                        text: root.sourcePathsBusy ? "识别中…" : "保存并重新识别"
                         primary: true
-                        onClicked: if (root.bridge)
-                            root.pathStatus = root.bridge.applySourcePaths(root.qqPath, root.wxPath, root.dtPath)
+                        enabled: !root.sourcePathsBusy && !!root.bridge
+                        onClicked: {
+                            root.sourcePathsBusy = true
+                            root.pathStatus = "正在保存路径并重新识别…"
+                            root.bridge.applySourcePaths(root.qqPath, root.wxPath, root.dtPath)
+                        }
                     }
                     Item { Layout.fillWidth: true }
                 }
@@ -1010,6 +1100,7 @@ Item {
                     spacing: 8
                     PressButton {
                         text: "测试当前 AI 连接"
+                        primary: true
                         onClicked: if (root.bridge) {
                             root.llmTestText = "测试中…"
                             root.bridge.testLlm(root.llmKind, root.ollamaEndpoint,
@@ -1032,6 +1123,15 @@ Item {
                     onToggled: {
                         root.autoApprove = checked
                         if (root.bridge) root.bridge.setAutoApprove(checked)
+                    }
+                }
+                AppCheckbox {
+                    objectName: "forceAllLlmToggle"
+                    text: "强制全量 LLM 判定（分类器逃生开关：怀疑漏判时开启，所有消息跳过本地分类器直接送大模型）"
+                    checked: root.forceAllLlm
+                    onToggled: {
+                        root.forceAllLlm = checked
+                        if (root.bridge) root.bridge.setForceAllLlm(checked)
                     }
                 }
 
@@ -1057,6 +1157,14 @@ Item {
                     onToggled: {
                         root.mediaOcr = checked
                         if (root.bridge) root.bridge.setMediaOcr(checked)
+                    }
+                }
+                AppCheckbox {
+                    text: "微信图片识别（解密 4.x 加密图片后 OCR；按需单张、不预抓，默认关）"
+                    checked: root.mediaWechat
+                    onToggled: {
+                        root.mediaWechat = checked
+                        if (root.bridge) root.bridge.setWechatMedia(checked)
                     }
                 }
                 AppCheckbox {
@@ -1114,8 +1222,13 @@ Item {
                 RowLayout {
                     Layout.fillWidth: true
                     PressButton {
+                        text: "保存 AI 配置"
+                        primary: true
+                        onClicked: root.saveAiSettings()
+                    }
+                    PressButton {
                         text: "打开 AI 调试 / 对话"
-                        onClicked: if (root.bridge) root.bridge.requestAiDebug()
+                        onClicked: root.openAiDebugRequested()   // QML 直连 Main（可靠）
                     }
                     Item { Layout.fillWidth: true }
                 }
@@ -1136,10 +1249,11 @@ Item {
                     spacing: Theme.spacingMd
 
             SettingsGroup {
-                title: "推送渠道"
-                hint: "人不在电脑前时，把「新待办 / 待办到期」提醒转发到你的微信。填写任一渠道即可；免打扰时段内跳过网络推送。"
+                title: "通知渠道"
+                hint: "人不在电脑前时，把提醒转发到微信。填写任一渠道即可（WxPusher 免费、永久可用；消息经其服务器中转，仅含待办标题与时间，不含聊天原文）。三个渠道可同时填，会一起发。"
                 FormField {
                     label: "WxPusher token"
+                    placeholder: "AT_xxx（推荐，免费）"
                     text: root.wxpusher
                     onTextChanged: root.wxpusher = text
                 }
@@ -1152,6 +1266,48 @@ Item {
                     label: "PushPlus token"
                     text: root.pushplus
                     onTextChanged: root.pushplus = text
+                }
+                RowLayout {
+                    Layout.fillWidth: true
+                    spacing: 8
+                    PressButton {
+                        text: "测试推送"
+                        onClicked: if (root.bridge) root.bridge.testPush()
+                    }
+                    Text {
+                        Layout.fillWidth: true
+                        text: root.llmTestText || ""
+                        color: Theme.muted
+                        font.family: Theme.fontFamily
+                        font.pixelSize: Theme.fontSizeSmall
+                        wrapMode: Text.WordWrap
+                    }
+                }
+            }
+
+            SettingsGroup {
+                title: "提醒规则"
+                hint: "「截止提醒」按提前分钟数推一次，受免打扰约束；「变更推送」在新待办/改期/完成时立刻推，不受免打扰约束（默认关）。"
+                AppCheckbox {
+                    text: "截止提醒推送（到期前按下方分钟数推一次；受免打扰约束）"
+                    checked: root.deadlinePush
+                    onToggled: root.deadlinePush = checked
+                }
+                RowLayout {
+                    spacing: 8
+                    Text {
+                        text: "提前提醒分钟数"
+                        color: Theme.muted
+                        font.family: Theme.fontFamily
+                        font.pixelSize: Theme.fontSizeSmall
+                    }
+                    FormField {
+                        Layout.preferredWidth: 90
+                        placeholder: "60"
+                        text: root.pushLeadMinutes
+                        onTextChanged: root.pushLeadMinutes = text
+                    }
+                    Item { Layout.fillWidth: true }
                 }
                 RowLayout {
                     spacing: 8
@@ -1181,14 +1337,29 @@ Item {
                     }
                     Item { Layout.fillWidth: true }
                 }
+                AppCheckbox {
+                    text: "变更实时推送（新待办/改期/完成时立刻推；不受免打扰约束，默认关）"
+                    checked: root.changePush
+                    onToggled: root.changePush = checked
+                }
                 RowLayout {
                     Layout.fillWidth: true
                     spacing: 8
                     PressButton {
-                        text: "测试推送"
-                        onClicked: if (root.bridge) root.llmTestText = root.bridge.testPush()
+                        text: "保存推送设置"
+                        primary: true
+                        onClicked: root.savePushSettings()
                     }
                     Item { Layout.fillWidth: true }
+                }
+            }
+
+            SettingsGroup {
+                title: "手机日历同步"
+                hint: "已移到左侧「手机日历」页——连接模式（CalDAV 账户 / URL 订阅 / 本地 ICS）、地址与凭据都在那里设置。"
+                PressButton {
+                    text: "前往手机日历设置"
+                    onClicked: root.selectSettingsSection(5)
                 }
             }
                 }  // pushForm
@@ -1235,6 +1406,90 @@ Item {
                     onTextChanged: root.dueMinutes = text
                     enabled: root.dueRemind
                 }
+                RowLayout {
+                    Layout.fillWidth: true
+                    PressButton {
+                        text: "保存扫描与提醒"
+                        primary: true
+                        onClicked: root.saveScanSettings()
+                    }
+                    Item { Layout.fillWidth: true }
+                }
+            }
+
+            SettingsGroup {
+                title: "定时通知判重豁免"
+                hint: "同一条通知每天发送（例如 Q 群管家每天发的晚自习请假）时，命中下面任意一条就每天各建一份待办；其余消息判重照旧。留空的项表示不限。"
+                FormField {
+                    label: "群号 / 显示名"
+                    placeholder: "如 123456 或 测试"
+                    text: root.dedupPeer
+                    onTextChanged: root.dedupPeer = text
+                }
+                FormField {
+                    label: "发送者"
+                    placeholder: "如 Q群管家"
+                    text: root.dedupSender
+                    onTextChanged: root.dedupSender = text
+                }
+                FormField {
+                    label: "正文关键词"
+                    placeholder: "如 晚自习请假"
+                    text: root.dedupKeyword
+                    onTextChanged: root.dedupKeyword = text
+                }
+                RowLayout {
+                    Layout.fillWidth: true
+                    spacing: 8
+                    PressButton {
+                        text: "添加豁免"
+                        primary: true
+                        onClicked: {
+                            if (!root.bridge) return
+                            if (root.bridge.addDedupExempt(root.dedupPeer,
+                                                           root.dedupSender,
+                                                           root.dedupKeyword)) {
+                                root.dedupPeer = ""
+                                root.dedupSender = ""
+                                root.dedupKeyword = ""
+                            }
+                        }
+                    }
+                    Text {
+                        Layout.fillWidth: true
+                        text: "三项全留空不会保存；添加后立即生效，无需重启。"
+                        color: Theme.faint
+                        font.family: Theme.fontFamily
+                        font.pixelSize: Theme.fontSizeAux
+                        wrapMode: Text.WordWrap
+                    }
+                }
+                Repeater {
+                    model: root.dedupExemptions
+                    delegate: RowLayout {
+                        required property int index
+                        required property var modelData
+                        Layout.fillWidth: true
+                        spacing: 8
+                        Text {
+                            Layout.fillWidth: true
+                            text: (modelData.peer ? "群:" + modelData.peer : "群:任意")
+                                  + "　" + (modelData.sender ? "发送者:" + modelData.sender : "发送者:任意")
+                                  + "　" + (modelData.keyword ? "含:" + modelData.keyword : "关键词:任意")
+                            color: Theme.muted
+                            font.family: Theme.fontFamily
+                            font.pixelSize: Theme.fontSizeSmall
+                            wrapMode: Text.WordWrap
+                        }
+                        PressButton {
+                            text: "删除"
+                            compact: true
+                            danger: true
+                            onClicked: if (root.bridge)
+                                           root.bridge.removeDedupExempt(index)
+                        }
+                    }
+                }
             }
                 }  // scheduleForm
             }      // pageSchedule
@@ -1252,18 +1507,120 @@ Item {
                     spacing: Theme.spacingMd
 
             SettingsGroup {
-                title: "日历订阅"
-                hint: "在手机日历的「订阅日历」里添加下面的地址，即可在系统日历看到所有待办的截止日期。"
-                Text {
+                title: "接入方式"
+                hint: "三种方式指向同一份待办，可同时用。CalDAV 账户：原生提醒、可被系统日历显示；URL 订阅：只读、手机删不掉电脑数据；本地 ICS：一次性快照，测试用。"
+                AppSelect {
+                    objectName: "calendarModeSelect"
                     Layout.fillWidth: true
-                    text: "工作原理：软件在本机提供一个日历订阅地址，手机日历会定期来读取待办并生成日历事件；"
-                          + "数据由手机主动拉取，不会从本机外发。手机需能访问到这个地址——若提示打不开，"
-                          + "请把 .env 里的 LOCALDIGEST_PUBLIC_URL 改成电脑的局域网 IP（如 http://192.168.1.10:8766）。"
-                    color: Theme.muted
-                    font.family: Theme.fontFamily
-                    font.pixelSize: Theme.fontSizeSmall
-                    wrapMode: Text.WordWrap
+                    model: [
+                        { key: "caldav", label: "CalDAV 账户（推荐 · 小米/鸿蒙原生日历）" },
+                        { key: "url", label: "URL 订阅（只读，最干净）" },
+                        { key: "ics", label: "本地 ICS 文件导入（一次性快照）" },
+                        { key: "off", label: "关闭（不同步到手机）" },
+                    ]
+                    currentKey: root.syncMode
+                    onSelected: (key, label) => {
+                        root.syncMode = key
+                        root.syncEnabled = (key === "caldav")
+                    }
                 }
+            }
+
+            SettingsGroup {
+                title: "CalDAV 账户设置"
+                hint: "仅「CalDAV 账户」模式需要。在电脑部署 Radicale 并加入 Tailscale 后填写；手机端用系统日历的「日程导入 → CalDAV 账户导入」连同一地址。保存后重启程序生效。"
+                visible: root.syncMode === "caldav"
+                AppCheckbox {
+                    text: "启用 CalDAV 同步（默认关）"
+                    checked: root.syncEnabled
+                    onToggled: root.syncEnabled = checked
+                }
+                FormField {
+                    label: "事件集合 URL（VEVENT，手机日历看这个）"
+                    placeholder: "http://100.107.240.121:5232/localdigest/localdigest-events/"
+                    text: root.syncEventUrl
+                    onTextChanged: root.syncEventUrl = text
+                }
+                FormField {
+                    label: "旧任务集合 URL（兼容字段，可留空）"
+                    placeholder: "http://100.107.240.121:5232/localdigest/todos3/"
+                    text: root.syncUrl
+                    onTextChanged: root.syncUrl = text
+                }
+                RowLayout {
+                    spacing: 8
+                    FormField {
+                        Layout.preferredWidth: 160
+                        label: "用户名"
+                        text: root.syncUser
+                        onTextChanged: root.syncUser = text
+                    }
+                    FormField {
+                        Layout.fillWidth: true
+                        label: "密码"
+                        password: true
+                        text: root.syncPassword
+                        onTextChanged: root.syncPassword = text
+                    }
+                }
+                AppCheckbox {
+                    text: "允许电脑→手机写入（下行，默认开）"
+                    checked: root.syncDownlink
+                    onToggled: root.syncDownlink = checked
+                }
+                AppCheckbox {
+                    text: "允许手机→电脑回写（上行，默认关 · 即「不要回滚」）"
+                    checked: root.syncUplink
+                    onToggled: root.syncUplink = checked
+                }
+                RowLayout {
+                    spacing: 8
+                    Text {
+                        text: "轮询间隔（秒）"
+                        color: Theme.muted
+                        font.family: Theme.fontFamily
+                        font.pixelSize: Theme.fontSizeSmall
+                    }
+                    FormField {
+                        Layout.preferredWidth: 90
+                        placeholder: "30"
+                        text: root.syncInterval
+                        onTextChanged: root.syncInterval = text
+                    }
+                    Item { Layout.fillWidth: true }
+                }
+                RowLayout {
+                    Layout.fillWidth: true
+                    spacing: 8
+                    PressButton {
+                        text: "测试连接"
+                        onClicked: root.testCalendarConnection()
+                    }
+                    Text {
+                        Layout.fillWidth: true
+                        text: root.connectionTestResult || ""
+                        color: Theme.muted
+                        font.family: Theme.fontFamily
+                        font.pixelSize: Theme.fontSizeSmall
+                        wrapMode: Text.WordWrap
+                    }
+                }
+                RowLayout {
+                    Layout.fillWidth: true
+                    spacing: 8
+                    PressButton {
+                        text: "保存同步设置"
+                        primary: true
+                        onClicked: root.saveSyncSettings()
+                    }
+                    Item { Layout.fillWidth: true }
+                }
+            }
+
+            SettingsGroup {
+                title: "URL 订阅"
+                hint: "仅「URL 订阅」模式用。在手机日历的「日程导入 → URL 导入日程」里添加下面的地址；数据由手机主动拉取，不会从本机外发。手机打不开时，把 .env 的 LOCALDIGEST_PUBLIC_URL 改成 Tailscale IP 或局域网 IP。"
+                visible: root.syncMode === "url"
                 RowLayout {
                     Layout.fillWidth: true
                     Text {
@@ -1286,8 +1643,132 @@ Item {
                     }
                 }
             }
+
+            SettingsGroup {
+                title: "本地 ICS 文件"
+                hint: "仅「本地 ICS 文件导入」模式用。导出后用手机文件管理器打开导入（一次性快照，不会自动更新）。"
+                visible: root.syncMode === "ics"
+                RowLayout {
+                    Layout.fillWidth: true
+                    spacing: 8
+                    PressButton {
+                        text: "导出待办日历（.ics）"
+                        onClicked: if (root.bridge) root.bridge.exportCalendarIcs()
+                    }
+                    Text {
+                        Layout.fillWidth: true
+                        text: "含全部有截止时间的待办；已完成带 [已完成] 前缀。"
+                        color: Theme.muted
+                        font.family: Theme.fontFamily
+                        font.pixelSize: Theme.fontSizeSmall
+                        wrapMode: Text.WordWrap
+                    }
+                }
+            }
+
+            SettingsGroup {
+                title: "手机端怎么用"
+                hint: "完成态用标题前缀 [已完成] 显示（手机日历的 VEVENT 没有勾选框）；请在电脑 GUI 勾选完成。"
+                Text {
+                    Layout.fillWidth: true
+                    text: "小米/红米：日历 → ··· → 设置 → 日程导入 → CalDAV 账号导入，"
+                          + "填事件集合 URL + 用户名密码；鸿蒙：日历 → 添加 → 导入日程 → 添加 CalDAV 日历。\n"
+                          + "同步频率建议 15 分钟。⚠ 不要在手机上删日程：上行默认关，"
+                          + "下轮同步会把该条目重新推送（复活），请在电脑端删除。"
+                    color: Theme.muted
+                    font.family: Theme.fontFamily
+                    font.pixelSize: Theme.fontSizeSmall
+                    wrapMode: Text.WordWrap
+                    lineHeight: 1.5
+                }
+            }
                 }  // calendarForm
             }      // pageCalendar
+
+            // ============ 页 6：外观主题 ============
+            Flickable {
+                id: pageAppearance
+                contentWidth: width
+                contentHeight: appearanceForm.implicitHeight + Theme.spacingSm
+                clip: true
+                boundsBehavior: Flickable.StopAtBounds
+                ColumnLayout {
+                    id: appearanceForm
+                    width: pageAppearance.width
+                    spacing: Theme.spacingMd
+
+                    SettingsGroup {
+                        title: "主题颜色"
+                        hint: "选择一套品牌配色，界面与 logo 会立即一起切换；设置会自动保存。"
+                        ColumnLayout {
+                            Layout.fillWidth: true
+                            spacing: Theme.spacingSm
+
+                            Repeater {
+                                model: root.themeOptions
+                                delegate: Rectangle {
+                                    required property var modelData
+                                    Layout.fillWidth: true
+                                    Layout.preferredHeight: 52
+                                    radius: Theme.radiusControl
+                                    color: modelData.key === root.bridge.themeName
+                                           ? Theme.accentSoft : Theme.surface
+                                    border.width: modelData.key === root.bridge.themeName ? 2 : 1
+                                    border.color: modelData.key === root.bridge.themeName
+                                                  ? Theme.accent : Theme.border
+
+                                    RowLayout {
+                                        anchors.fill: parent
+                                        anchors.leftMargin: Theme.spacingMd
+                                        anchors.rightMargin: Theme.spacingMd
+                                        spacing: Theme.spacingMd
+
+                                        // 主题色圆点
+                                        Rectangle {
+                                            Layout.preferredWidth: 22
+                                            Layout.preferredHeight: 22
+                                            radius: 11
+                                            color: modelData.color
+                                            border.width: 1
+                                            border.color: Theme.borderStrong
+                                        }
+                                        ColumnLayout {
+                                            Layout.fillWidth: true
+                                            spacing: 0
+                                            Text {
+                                                Layout.fillWidth: true
+                                                text: modelData.label
+                                                color: Theme.textMain
+                                                font.family: Theme.fontFamily
+                                                font.pixelSize: Theme.fontSizeBody
+                                                font.weight: Theme.fontWeightMedium
+                                            }
+                                            Text {
+                                                Layout.fillWidth: true
+                                                text: modelData.key
+                                                color: Theme.faint
+                                                font.family: Theme.fontFamilyMono
+                                                font.pixelSize: Theme.fontSizeCaption
+                                            }
+                                        }
+                                        Text {
+                                            visible: modelData.key === root.bridge.themeName
+                                            text: "✓ 使用中"
+                                            color: Theme.accent
+                                            font.family: Theme.fontFamily
+                                            font.pixelSize: Theme.fontSizeSmall
+                                            font.weight: Theme.fontWeightSemibold
+                                        }
+                                    }
+                                    TapHandler {
+                                        onTapped: if (root.bridge) root.bridge.applyTheme(modelData.key)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }  // appearanceForm
+            }      // pageAppearance
         }          // StackLayout sections
     }              // Row
 

@@ -1,0 +1,240 @@
+LocalDigest 媒体能力测试 · 模拟数据包使用说明
+========================================================================
+生成时间：2026-12-06（周日）    对应版本：0.3.11
+数据目录：项目根 / 模拟测试数据/
+所有触发条件均按当前代码实测口径整理（见文末「代码依据」）。
+注：MEMORY.md 里记的版本 0.3.2 已过时，以 localdigest/__init__.py 的 0.3.11 为准。
+
+
+一、包里有什么
+------------------------------------------------------------------------
+00_测试说明.txt            本文件
+01_文本通知.txt            12 条可直接复制发送的文字通知（含正例/边界/对照组）
+02_语音稿.txt              ASR 录音稿 3 条 + 各平台语音前提
+自检结果.txt               发出前自检的实测输出（复用项目自身解析函数）
+_生成与自检.py             一键重跑：重新生成全部数据 + 自检
+                          .venv/Scripts/python.exe 模拟测试数据/_生成与自检.py
+
+附件/（6 个，覆盖 attachment.py 支持的全部格式）
+  期末考核安排通知.docx    含标题/段落/表格
+  志愿者排班表.xlsx        两个 sheet，含「张大炜」
+  补考安排通知.pdf         文本型 PDF，pypdf 可抽取中文
+  讲座改期通知.txt
+  值班安排.csv
+  课程复习要点.md          ★边界用例：无通知要点，预期摘要阶段降级
+
+图片/（4 张，白底黑字、150dpi、微软雅黑，已用项目 RapidOCR 实测识别）
+  志愿者入选名单_含张大炜.png   ★名单图，含本人 → 预期 selected
+  期末机房值日表_不含本人.png   ★名单图，不含本人 → 预期 not_found
+  班会通知海报.png              纯通知文字图 → OCR 后应判为通知
+  期末考试安排表.png            表格图 → OCR 后应判为通知
+
+自检结果（2026-12-06 实测，全部通过）：
+  6/6 附件能抽出文本；PDF 中文 172 字正常抽取。
+  4/4 图片 OCR 成功（247 / 217 / 172 / 102 字）。
+  名单图 A：looks_like_name_list=True，match_name_list=selected，证据 ["张大炜"]
+  名单图 B：looks_like_name_list=True，match_name_list=not_found
+  两张纯通知图：looks_notifiable=True；规则层对照组 C1/C2/C3 均 drop=True。
+
+与已有 tools/make_test_messages.py + data/test_fixtures/ 的区别：
+  那一套是「本地离线注入」用的 fixture（含模拟 qq_cache 目录、从本机微信
+  VoiceInfo 采样的真实 SILK 语音），供单元/集成测试跑通富化链；
+  本包是「在 QQ / 微信 / 钉钉客户端里手动发送」用的素材，按三平台各自的
+  采集白名单、缓存前提与开关组织，附发送顺序和验证点。两者互补，别混用。
+
+
+二、测试前必做的 4 件事
+------------------------------------------------------------------------
+1) 打开媒体开关。配置文件：项目根 / data/settings.json 的 "media" 段。
+   当前实际状态：
+       {"ocr_enabled": true, "asr_enabled": true, "attachment_enabled": true}
+   还缺两项，必须补上，否则微信图片根本不会被扫描：
+       "wechat_media_enabled": true      ← 微信图片(3)/视频(43) 的采集总闸
+       "asr_model_size": "tiny"          ← tiny 模型本机已缓存，避免 small 首次下载
+   建议整段改成：
+       "media": {
+         "ocr_enabled": true,
+         "asr_enabled": true,
+         "attachment_enabled": true,
+         "wechat_media_enabled": true,
+         "asr_model_size": "tiny"
+       }
+   GUI 等价入口：设置页的「图片 OCR / 语音 ASR / 附件摘要 / 微信图片识别」四个开关。
+   改完重启程序（配置在启动/更新设置时读取）。
+
+2) 把要发消息的三个会话都勾进监听范围（设置页的会话勾选），
+   否则发了也采集不到。QQ 群 / 微信群 / 钉钉群分别勾。
+
+3) 确认 LLM 后端可用（Ollama qwen3.6:35b 或 OpenAI 兼容后端）。
+   附件摘要 file_to_summary 会调 LLM 提炼要点，LLM 不通 → 富化记 failed。
+
+4) 时间范围：新发的消息是「现在」，注意设置里的起始时间不要卡在未来。
+
+
+三、平台 × 能力 触发矩阵（代码实测口径）
+------------------------------------------------------------------------
+平台 | 发送形态        | 解析出 media_kind | 触发能力      | 必须满足
+-----|-----------------|-------------------|---------------|------------------------------
+QQ   | 图片(etype=2)   | image             | OCR           | ocr_enabled；图片缓存未被清理（刚发）
+QQ   | 语音(etype=4)   | audio             | ASR           | asr_enabled；Ptt/*.amr 存在
+QQ   | 文件(etype=3)   | file              | 附件摘要      | attachment_enabled；★文件须先在 QQ 里点「下载」
+微信 | 文本(1)         | 无                | 基础判定      | —
+微信 | 图片(3)         | wechat_image      | OCR(解密 .dat) | ocr_enabled **且** wechat_media_enabled
+微信 | 语音(34)        | wechat_audio      | ASR(media_N.plain) | asr_enabled；**必须本机播放过一次**
+微信 | 文件(appmsg=49) | file              | 附件摘要      | attachment_enabled；文件已被微信下载到本机
+     |                 |                   |               | （msg/file/年月/ 按文件名定位，type=6 才算文件）
+钉钉 | 文本(1)         | 无                | 基础判定      | —
+钉钉 | 图片(ctype=2)   | image             | OCR           | ocr_enabled；blurredPath 直接读
+钉钉 | 富文本内嵌图    | inline_image      | OCR + 名单识别 | ocr_enabled；im_image_info 有本地图
+钉钉 | 文件(4/500/501) | file              | 附件摘要      | attachment_enabled
+钉钉 | 音频(1400)      | audio             | ASR           | 走 QQ 的 Ptt 定位，缓存路径不一致 → 本次不推荐
+
+★ 2026-12-06 实测更新：微信文件消息（appmsg 低 32 位=49 的复合类型）已支持采集，
+  XML <type>6</type> 的才算文件；链接/小程序/视频等卡片占位由规则层直接丢弃。
+  附件定位兜底：md5 未命中时按原始文件名在 QQ FileRecv / 微信 msg/file 查找。
+
+附件格式白名单：.pdf / .docx / .xlsx / .xlsm / .txt / .md / .csv / .log
+（.doc / .xls / .ppt / .zip / 图片型 PDF 不支持，抽取会失败或为空）
+
+
+四、建议发送顺序（一次一轮，便于按 msg_id 对齐日志）
+------------------------------------------------------------------------
+第 0 步：改完配置 → 重启程序 → 点托盘菜单「立即扫描（刷新数据后扫描）」，
+        确认运行日志里出现本轮采集轮次，再开始发消息。
+
+第 1 步【QQ】—— 覆盖三项能力
+  a. 01_文本通知.txt 的 T1（文字）
+  b. 图片/班会通知海报.png（发图片，测 QQ 图片 OCR）
+  c. 附件/期末考核安排通知.docx（发文件，测 docx 摘要）
+  d. 照 02_语音稿.txt 的 V1 录一条语音（测 QQ ASR）
+  e. 可选换格式：附件/志愿者排班表.xlsx、补考安排通知.pdf、值班安排.csv
+
+第 2 步【微信】—— 重点是两个「双开关/必须播放」的坑
+  a. T2（文字，长通知可换 D1，测 zstd 压缩长文本）
+  b. 图片/期末考试安排表.png（发图片，测微信 .dat 解密 + OCR）
+  c. 照 V2 录语音，★发完后在本机点开播放一次★，再重新解密/立即扫描
+  d. 微信不要发文件（不采集，发了也没结果）
+
+第 3 步【钉钉】—— 重点测名单图
+  a. T3 / T5（文字）
+  b. 附件/讲座改期通知.txt（发文件，测 txt 摘要）
+  c. 图片/期末机房值日表_不含本人.png（普通图片，测 ctype=2 直读 OCR）
+
+第 4 步【报名 → 名单联动】（钉钉优先，最能体现本项目特色）
+  ① 先在同一个钉钉群发 B1 志愿者招募通知（报名类，due_at = 发布日）；
+  ② 等它被判定、审批页出现「报名：…」后；
+  ③ 再发 图片/志愿者入选名单_含张大炜.png（作为图片消息，若能发成
+     富文本内嵌图更好，会走 inline_image 分支并打 [名单/图片文字识别] 标记）；
+  ④ 名单 OCR 命中「张大炜」→ name_list_result=selected →
+     派生「参加：校园迎新志愿服务」活动日待办（event_day 取 B1 的活动日）。
+  ★顺序反了不行：derive_event_todo 要找同会话最近一条 is_signup=1 的记录。
+
+第 5 步【对照组】在任一平台发 C1 收到 / C2 纯链接 / C3 模糊讨论，
+        验证规则层把它们 drop 掉、审批页不出现待办。
+
+
+五、逐条预期结果
+------------------------------------------------------------------------
+文本通知 T1~T5：规则层不 drop → LLM 判定为通知 → 审批页出现待办。
+  T1 应抽出 12-09 14:30 / A305；T5 测「调整为/改为」改期；D1 测长文关键句。
+  T6「周六开会」：只验证「不被 should_drop_short_result 误杀」(drop=False)，
+  因无绝对日期，兜底/LLM 可能不产待办，属预期。
+  C1/C2/C3：evaluate.drop=True，不进 LLM，审批页不应出现。
+
+图片：
+  班会通知海报 → OCR 出「12月9日 下午14:30 / A305 / 班会」→
+     富化文本可判通知 → 待办（标题含班会，due 12-09 14:30）。
+  期末考试安排表 → OCR 出 4 门课时间地点 → 通知判定 → 待办。
+  志愿者入选名单 → OCR 247 字，looks_like_name_list=True，
+     match_name_list=selected（证据「张大炜」），备注会带 [名单核对]。
+  期末机房值日表 → not_found，备注「名单共 N 行文字，未找到你的名字」。
+
+附件：enrich 会把摘要追加成
+     「原文占位\n[附件/媒体摘要] <LLM 提炼的事项/时间/地点/对象>」
+  只有「课程复习要点.md」是刻意反例：抽取成功但无通知要点，
+  file_to_summary 抛「附件摘要无通知要点」→ extract_status=failed，
+  消息保持 pending 等待重试（P0-16 行为），这是预期，不是 bug。
+
+语音：日志出现「语音转写完成」，msg.text 变成转写文本，
+     含时间+事项词 → 进通知判定 → 审批页待办。
+
+
+六、怎么判断成功（三个观察点）
+------------------------------------------------------------------------
+1) 运行日志（RunlogView / logs）：搜「[富化 msg#」，
+   一条完整链路应依次出现：
+     识别到媒体类型=xxx md5=...
+     命中本地图片 / 命中本地附件 / 命中本地语音 / 命中微信语音 BLOB
+     图片 OCR 完成（x.xx s，N 字）：... / 附件摘要完成 / 语音转写完成
+   失败时会出现「缓存未命中」「开关关闭」「富化失败」并给出具体原因。
+
+2) 影子表（data/digest.sqlite3），可直接查最近 30 条：
+     SELECT platform, media_kind, extractor, extract_status,
+            substr(content,1,100)
+     FROM messages ORDER BY rowid DESC LIMIT 30;
+   期望 extract_status='done'，extractor 为 ocr / asr / attachment；
+   skipped=开关没开或视频，failed=缓存未命中/模型异常/无通知要点。
+
+3) 审批页：出现对应待办；点开详情应能看到富化后的正文与附件/名单摘要。
+   若开了自动审批则直接进待办列表；否则在「待审批」里。
+
+
+七、平台差异与常见 miss（必读，能省大量排查时间）
+------------------------------------------------------------------------
+★ 2026-12-06 实测排障结论（今天遇到的就是这些）：
+  1) 测试会话必须先勾进监听范围！实测发消息的 QQ 群不在监听列表时，
+     消息根本不进处理链路（processed_messages 里没有该群）。
+     发完没反应，先检查监听页的会话勾选。
+  2) QQ 附件读不到的主因：QQ 收到文件只显示气泡，**点「下载」才落盘**
+     （FileRecv 目录，按原始文件名存储）。不下载 → md5 定位 miss →
+     file_cache_miss。测试发附件后，先在 QQ 里把文件下载下来再扫描。
+     现在程序也会按文件名在 FileRecv 里兜底查找。
+  3) QQ 图片注意：拖进聊天框的 PNG 可能被 QQ 当「文件」发送（etype=3），
+     走的是附件链路不是 OCR 链路；发图片请直接截图/粘贴/以图片方式发送
+     （etype=2）。另外自己发出的图不一定会落 Pic/Ori 缓存，接收图点开
+     大图后才落盘。
+  4) 附件格式白名单：.pdf/.docx/.xlsx/.txt/.csv/.md/.log 可读；
+     .xls/.doc（旧格式）/ .pptx / 安装包等**不支持**，抽取会失败。
+  5) 快照没刷新 = 消息永远进不来。QQ 正在运行不影响解密（实测手动
+     刷新成功）；若「立即扫描」后仍无新消息，看日志是否有
+     「QQ 解密完成」，没有则到设置页单独点 QQ 的取钥解密。
+
+· 微信图片是「双开关」：ocr_enabled + wechat_media_enabled 缺一不可。
+  后者默认 false，且它同时控制 SQL 是否取 local_type IN (3,43) 的消息，
+  只开 ocr_enabled 会连消息都采集不到。
+· 微信语音必须在【本机播放过】才有 VoiceInfo.voice_data；
+  否则报 wechat_audio_cache_miss。发了不点开 = 测不到 ASR。
+· 微信 4.x 图片是加密 .dat（V0/V1/V2），靠 packed_info_data 里的 md5
+  候选定位解密；老版本/未落盘的图片会报 wechat_image_decrypt_failed 并降级
+  为「[微信图片内容未能读取]」（miss_fallback 默认开，不会卡死 pending）。
+· QQ 媒体靠 md5 找磁盘缓存：图片 Pic/<年月>/Ori/<md5>.<ext>、文件 File/、
+  语音 Ptt/<年月>/Ori/<md5>.amr。刚发的图命中率最高；过期缓存被 QQ 清理
+  后会出现 image_cache_miss（探针报告实测旧快照只有 9% 命中）。
+· 钉钉图片优先用消息自带 blurredPath 直读；富文本内嵌图走 inline_image，
+  按 im_image_info 的 mid 关联找本地图，识别结果会打
+  「[名单/图片文字识别]」前缀，name_list 模块只认这个标记后的文本。
+· 名单判定条件：OCR 文本含表头（姓名/名字/名单/班级）且
+  （≥5 行 或 命中班级正则）。所以名单图务必有表头 + 至少 6 行。
+· 身份比对用设置里的「我的身份」display + aliases；本包按
+  display=张大炜 / aliases=张大伟,大炜 设计，若你改过身份记得同步。
+· 附件摘要依赖 LLM：抽取文本成功 ≠ 摘要成功；LLM 返回「无通知要点」
+  时按失败处理。这也是「课程复习要点.md」被设计成反例的原因。
+· 视频（QQ etype=5 / 微信 43 / 钉钉 1200）一律 skipped，不做转写。
+· 同一条消息判重靠三层哈希，重复发同一张图/同一个文件不会重复分析；
+  要重测请换内容或等提取缓存失效（换图片/改文件名再发）。
+
+
+八、代码依据（想核对时按图索骥）
+------------------------------------------------------------------------
+· 富化分派与每种 media_kind 的处理：localdigest/media/enrich.py
+· 各平台消息类型 → media_kind：
+    QQ       core/parsers/messages.py        （etype 2/3/4/5 映射）
+    微信     core/parsers/wechat_messages.py （local_type 1/3/34/43）
+    钉钉     core/parsers/dingtalk_messages.py（contentType 2/4/500/1400、inline_image）
+· 微信采集 SQL 的 local_type 白名单：core/adapters/wechat_repo.py:141
+· 开关默认值：settings.py get_media_config()；配置文件 data/settings.json
+· 附件格式与摘要 prompt：media/attachment.py
+· 名单判定与身份比对：media/name_list.py（looks_like_name_list / match_name_list）
+· 报名两阶段与「参加：」派生：media/signup.py（derive_event_todo）
+· 规则层词表与前置丢弃：llm/rules.py（EVENT_WORDS / evaluate / looks_notifiable）
+· 媒体字节来源与 SILK_V3 链路：media/PROBE_REPORT.md

@@ -105,14 +105,22 @@ def _todo_event(t: dict) -> list[str] | None:
     except ValueError:
         return None
 
-    status = "COMPLETED" if t.get("done") else "CONFIRMED"
+    done = bool(t.get("done"))
+    # RFC 5545 的 VEVENT STATUS 只允许 TENTATIVE/CONFIRMED/CANCELLED；
+    # COMPLETED 是 VTODO 的状态。完成态已用标题前缀表达，这里保持
+    # CONFIRMED，避免严格客户端（如部分小米日历版本）把非法状态过滤掉。
+    status = "CONFIRMED"
+    # 手机日历不展示 VEVENT 的完成态（VEVENT 没有勾选框），用标题前缀表达，
+    # 这样小米/鸿蒙原生日历里也能一眼看出哪些已完成。UID 保持不变 → 手机端
+    # 刷新是「更新同一条」而不是「新增一条」。
+    title = ("[已完成] " if done else "") + str(t.get("title") or "")
     uid = str(t.get("id") or "")
     lines = [
         "BEGIN:VEVENT",
         f"UID:{uid}@localdigest",
         f"DTSTAMP:{_dtstamp(t)}",
         start,
-        f"SUMMARY:{_escape_text(t.get('title'))}",
+        f"SUMMARY:{_escape_text(title)}",
         f"STATUS:{status}",
     ]
     note = t.get("note")
@@ -120,6 +128,38 @@ def _todo_event(t: dict) -> list[str] | None:
         lines.append(f"DESCRIPTION:{_escape_text(note)}")
     lines.append("END:VEVENT")
     return lines
+
+
+def build_vevent(todo: dict, uid: str | None = None,
+                 alarm_minutes: int = 15) -> str:
+    """单条待办 → 单个 VCALENDAR（内含一个 VEVENT + VALARM）。
+
+    Radicale 要求一次 PUT 只能有一个 UID，所以下行不能直接用 ``build_ics``
+    （那是多事件订阅文件）。本函数复用 ``_todo_event`` 的生成逻辑，保证
+    「URL 订阅」和「CalDAV 事件集合」两条路产出的 VEVENT 完全一致（含
+    ``[已完成]`` 前缀）。``alarm_minutes`` 为 0 时不写 VALARM。
+    """
+    ev = _todo_event(todo)
+    if ev is None:
+        return ""
+    if uid:
+        ev = [f"UID:{uid}" if x.startswith("UID:") else x for x in ev]
+    lines = [
+        "BEGIN:VCALENDAR", "VERSION:2.0", "PRODID:-//LocalDigest//CN",
+        "CALSCALE:GREGORIAN",
+        "BEGIN:VTIMEZONE", f"TZID:{TZID}", "BEGIN:STANDARD",
+        "DTSTART:19700101T000000", "TZOFFSETFROM:+0800",
+        "TZOFFSETTO:+0800", "TZNAME:CST", "END:STANDARD", "END:VTIMEZONE",
+    ]
+    if alarm_minutes > 0 and not todo.get("done"):
+        # VALARM 必须放在 VEVENT 内部（END:VEVENT 之前）；已完成待办不再提醒。
+        ev = ev[:-1] + [
+            "BEGIN:VALARM", "ACTION:DISPLAY",
+            f"TRIGGER:-PT{alarm_minutes}M",
+            "DESCRIPTION:待办截止提醒", "END:VALARM", ev[-1],
+        ]
+    lines += ev + ["END:VCALENDAR", ""]
+    return "\r\n".join(_fold(x) for x in lines)
 
 
 def build_ics(todos: list[dict]) -> str:

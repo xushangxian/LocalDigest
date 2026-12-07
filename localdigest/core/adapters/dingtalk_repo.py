@@ -37,6 +37,34 @@ def _connect(plain_db: str | Path) -> sqlite3.Connection | None:
         return None
 
 
+def _load_image_paths(con: sqlite3.Connection) -> dict[int, tuple[str, ...]]:
+    """读 ``im_image_info`` 的 mid → 本地缓存图片路径（只保留存在的文件）。
+
+    钉钉富文本内嵌图（ctype 3100 等）本体不在附件里，payloadV2 只给显示
+    尺寸；用显示尺寸去匹配缓存图片的真实像素几乎必然落空。库里这张表保存
+    了 mid 与实际缓存文件的可靠关联，传给 Message.media_candidates 后 OCR
+    就能直接命中，不再依赖「按尺寸猜」。老库没这张表时返回空字典。
+    """
+    out: dict[int, list[str]] = {}
+    try:
+        rows = con.execute(
+            "SELECT mid, local_path FROM im_image_info "
+            "WHERE local_path IS NOT NULL AND local_path <> ''"
+        ).fetchall()
+    except sqlite3.Error:
+        return out
+    for r in rows:
+        try:
+            mid = int(r["mid"])
+        except (ValueError, TypeError):
+            continue
+        path = str(r["local_path"] or "")
+        if not Path(path).is_file():
+            continue
+        out.setdefault(mid, []).append(path)
+    return {mid: tuple(paths) for mid, paths in out.items()}
+
+
 def _load_users(con: sqlite3.Connection) -> dict:
     users: dict = {}
     try:
@@ -133,6 +161,7 @@ def iter_dingtalk_messages(plain_db: str | Path,
     cur_uid = _cur_uid(plain_db)
     users = _load_users(con)
     names = load_dingtalk_names(plain_db)
+    image_paths = _load_image_paths(con)
 
     def _gen():
         try:
@@ -156,7 +185,13 @@ def iter_dingtalk_messages(plain_db: str | Path,
                     if r["recallStatus"]:
                         continue
                     conv_title = names.get(r["cid"], str(r["cid"] or ""))
-                    msg = parse_dingtalk_message(r, conv_title, users, cur_uid)
+                    try:
+                        mid_key = int(r["mid"])
+                    except (ValueError, TypeError):
+                        mid_key = None
+                    msg = parse_dingtalk_message(
+                        r, conv_title, users, cur_uid,
+                        image_paths=image_paths.get(mid_key, ()))
                     if msg is not None:
                         yield msg
         finally:

@@ -15,6 +15,7 @@ from __future__ import annotations
 import sqlite3
 from datetime import datetime, timedelta
 
+from localdigest import settings
 from localdigest.config import config
 from localdigest.push.channels import in_quiet_hours, push
 
@@ -89,15 +90,24 @@ def mark_pushed(todo_id: str, status: str, channel: str) -> None:
         conn.close()
 
 
-def push_once(now: datetime | None = None, lead_minutes: int = 60,
+def push_once(now: datetime | None = None, lead_minutes: int | None = None,
               sender=None, on_due=None) -> dict:
     """单次推送轮询，返回 {"quiet", "checked", "sent", "due"}。
 
+    - ``lead_minutes``：None 时读设置 ``push.lead_minutes``（默认 60）；
+      显式传值仍优先，便于测试与调用方定制；
     - ``sender``：外部渠道（默认三渠道 HTTP），可注入便于测试；
     - ``on_due``：本地提醒回调，每到一个待办 **不受免打扰影响** 都会调用，
       用于桌面通知（免打扰只约束网络推送）。
+    - ``push.deadline_enabled=False`` 时整轮跳过（设置页开关）。
     """
     now = now or datetime.now()
+    pcfg = settings.get_push_config()
+    if not pcfg["deadline_enabled"]:
+        return {"quiet": False, "checked": 0, "sent": 0, "due": 0,
+                "disabled": True}
+    if lead_minutes is None:
+        lead_minutes = pcfg["lead_minutes"]
     if in_quiet_hours(now) and on_due is None:
         return {"quiet": True, "checked": 0, "sent": 0, "due": 0}
 

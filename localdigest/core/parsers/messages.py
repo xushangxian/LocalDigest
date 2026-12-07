@@ -96,6 +96,10 @@ class Message:
     # 本体不在附件里；enrich 阶段按尺寸查 OCR 快照，拿到名单/表格识别文本。
     inline_w: int = 0
     inline_h: int = 0
+    # 微信 4.x 图片 md5 候选（从 packed_info_data protobuf 提取）。可能多个
+    # （原图/缩略图/气泡图），enrich 按顺序逐个尝试定位 .dat 文件。带默认值
+    # 不破坏既有构造与测试。
+    media_candidates: tuple[str, ...] = ()
 
     @property
     def is_self(self) -> bool:
@@ -163,8 +167,22 @@ def _fields(b: bytes) -> dict[int, list[bytes]]:
 
 
 def _clean_text(raw: bytes) -> str:
-    """UTF-8 解码并去掉控制符（保留换行/制表符/中文/emoji）。"""
-    s = raw.decode("utf-8", "replace").replace("\ufffd", "")
+    """解码消息正文并去掉控制符（保留换行/制表符/中文/emoji）。
+
+    旧实现直接 ``decode("utf-8","replace")`` 再把 U+FFFD 删掉，遇到 GBK 编码的
+    老消息会**静默丢字**，表现为「原文显示不全」。这里先按 UTF-8 严格解，
+    失败再退 GB18030（覆盖 GBK/GB2312），最后才用替换字符兜底。
+    """
+    if not raw:
+        return ""
+    try:
+        s = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        try:
+            s = raw.decode("gb18030")
+        except UnicodeDecodeError:
+            s = raw.decode("utf-8", "replace")
+    s = s.replace("\ufffd", "")
     return "".join(ch for ch in s if ch.isprintable() or ch in "\n\t").strip()
 
 
@@ -181,7 +199,17 @@ def parse_message(row: Mapping[str, Any], table: str) -> Message | None:
     sender_uid = row["40020"] or ""
     if not sender_uid and F_SENDER_UID_IN_BODY in f:
         sender_uid = f[F_SENDER_UID_IN_BODY][0].decode("utf-8", "replace")
-    sender_nick = row["40093"] or ""
+    # 群消息的发送者中文名在 [40090]（群名片/显示名），[40093] 通常为空；
+    # 老库/私聊用 [40093]。优先 40090，其次 40093。
+    sender_nick = ""
+    for key in ("40090", "40093"):
+        try:
+            val = row[key]
+        except (KeyError, IndexError):
+            continue
+        if val and str(val).strip():
+            sender_nick = str(val).strip()
+            break
 
     # 媒体公共字段（图片/文件/视频都有 45406 md5）
     md5_raw = f.get(F_MEDIA_MD5, [b""])[0]

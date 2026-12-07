@@ -21,6 +21,10 @@ FocusScope {
     // 表单型弹层可设 false：由调用方校验通过后再 close()。
     property bool closeOnConfirm: true
     property bool closeOnCancel: true
+    // 长表单（例如来源原文很多时）不能把底部按钮顶出屏幕：主体区单独滚动，
+    // 面板高度封顶，页脚按钮始终留在可视区。
+    property int maxBodyHeight: 260
+    readonly property int maxPanelHeight: Math.max(240, parent.height - Theme.spacing3xl)
     default property alias content: body.data
 
     signal confirmed()
@@ -76,7 +80,8 @@ FocusScope {
     Rectangle {
         id: panel
         width: Math.min(parent.width - Theme.spacing3xl, Theme.dialogWidth)
-        height: content.implicitHeight + Theme.cardPadding * 2
+        height: Math.min(content.implicitHeight + Theme.cardPadding * 2,
+                         dialog.maxPanelHeight)
         anchors.centerIn: parent
         radius: Theme.radiusPanel
         color: Theme.surface
@@ -97,6 +102,7 @@ FocusScope {
             Text {
                 visible: dialog.title !== ""
                 Layout.fillWidth: true
+                Layout.rightMargin: Theme.touchTarget
                 text: dialog.title
                 color: Theme.textMain
                 font.family: Theme.fontFamily
@@ -116,10 +122,21 @@ FocusScope {
                 wrapMode: Text.WordWrap
             }
 
-            ColumnLayout {
-                id: body
+            Flickable {
+                id: bodyScroll
                 Layout.fillWidth: true
-                spacing: Theme.fieldGap
+                Layout.fillHeight: true
+                implicitHeight: Math.min(body.implicitHeight, dialog.maxBodyHeight)
+                clip: true
+                contentWidth: width
+                contentHeight: body.implicitHeight
+                boundsBehavior: Flickable.StopAtBounds
+
+                ColumnLayout {
+                    id: body
+                    width: bodyScroll.width
+                    spacing: Theme.fieldGap
+                }
             }
 
             RowLayout {
@@ -145,6 +162,36 @@ FocusScope {
                         dialog.confirmed()
                         if (dialog.closeOnConfirm) dialog.close()
                     }
+                }
+            }
+        }
+
+        // 固定关闭入口：正文再长也不会把关闭按钮挤出可视区。
+        Rectangle {
+            anchors.top: parent.top
+            anchors.right: parent.right
+            anchors.margins: 6
+            width: Theme.touchTarget
+            height: Theme.touchTarget
+            radius: Theme.radiusSmall
+            color: closeArea.containsMouse ? Theme.hoverOverlay : "transparent"
+
+            Text {
+                anchors.centerIn: parent
+                text: "×"
+                color: Theme.muted
+                font.family: Theme.fontFamily
+                font.pixelSize: Theme.fontSizeSectionTitle
+            }
+
+            MouseArea {
+                id: closeArea
+                anchors.fill: parent
+                hoverEnabled: true
+                cursorShape: Qt.PointingHandCursor
+                onClicked: {
+                    dialog.canceled()
+                    if (dialog.closeOnCancel) dialog.close()
                 }
             }
         }

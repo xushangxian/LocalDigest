@@ -18,3 +18,14 @@ Register-ScheduledTask -TaskName "LocalDigest" -Action $action -Trigger $trigger
 
 Write-Host "已注册计划任务 LocalDigest（登录时自启）。"
 Write-Host "如需立即运行某用户环境，注销重登，或手动：Start-ScheduledTask -TaskName LocalDigest"
+
+# 手机日历双向同步所需的私有 CalDAV 服务（仅监听 Tailscale IP）
+$radicaleConf = Join-Path $root "tools\caldav\radicale.conf"
+if (Test-Path $radicaleConf) {
+    $radicaleAction = New-ScheduledTaskAction -Execute $pythonw `
+        -Argument "-m radicale --config `"$radicaleConf`"" -WorkingDirectory $root
+    Register-ScheduledTask -TaskName "LocalDigest-CalDAV" -Action $radicaleAction `
+        -Trigger $trigger -Settings $settings -RunLevel Highest -Force `
+        -Description "LocalDigest 私有 CalDAV（Radicale，仅 Tailscale 网卡）"
+    Write-Host "已注册计划任务 LocalDigest-CalDAV（登录时自启）。"
+}

@@ -16,6 +16,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import struct
+from functools import lru_cache
 from pathlib import Path
 
 from Crypto.Cipher import AES
@@ -30,7 +31,15 @@ ROUND_COUNT = 256000
 SQLITE_MAGIC = b"SQLite format 3\x00"
 
 
+@lru_cache(maxsize=16)
 def _derive_keys(key32: bytes, salt: bytes) -> tuple[bytes, bytes]:
+    """派生 AES/HMAC 密钥。25.6 万轮 PBKDF2 很贵，按 (key, salt) 缓存。
+
+    多账号归属识别会对同一把候选 key 逐个库做 ``key_matches_wechat``，
+    再对选中的库做 ``decrypt_wechat``；两者用相同 salt 时结果完全相同，
+    缓存后一个账号只算一次而不是「库数 × 2」次。salt 来自库首页，参与
+    cache key，不同库不会串味；maxsize=16 限制常驻内存。
+    """
     enc_key = hashlib.pbkdf2_hmac("sha512", key32, salt, ROUND_COUNT, dklen=KEY_SIZE)
     salted_salt = bytes(b ^ 0x3A for b in salt)
     auth_key = hashlib.pbkdf2_hmac("sha512", enc_key, salted_salt, 2, dklen=KEY_SIZE)
@@ -38,40 +47,51 @@ def _derive_keys(key32: bytes, salt: bytes) -> tuple[bytes, bytes]:
 
 
 def decrypt_wechat(db_path: str | Path, key: bytes, out_path: str | Path) -> Path:
-    """用 32 字节密钥手动解密 WeChat 4.x 库到明文 sqlite3，返回输出路径。"""
+    """用 32 字节密钥手动解密 WeChat 4.x 库到明文 sqlite3，返回输出路径。
+
+    逐页流式读写：旧实现 ``read_bytes()`` 整库入内存，再 ``bytearray`` 拼出
+    完整明文，最后 ``bytes(plain)`` 又复制一次——峰值约 3 倍库大小，几百 MB
+    的消息库会瞬间吃掉上 GB 内存。这里一次只读/写一页，峰值固定 4KB。
+    HMAC 校验失败时删除已写出的部分文件，保持「失败不留残缺快照」的旧语义。
+    """
     db_path = Path(db_path)
     out_path = Path(out_path)
     if len(key) != KEY_SIZE:
         raise ValueError(f"WeChat 密钥需 32 字节，实际 {len(key)} 字节")
 
-    data = db_path.read_bytes()
-    salt = data[:SALT_SIZE]
-    enc_key, auth_key = _derive_keys(key, salt)
+    end = PAGE_SIZE - RESERVE  # 4016
+    enc_key: bytes | None = None
+    auth_key: bytes | None = None
+    try:
+        with db_path.open("rb") as fin, out_path.open("wb") as fout:
+            p = 0
+            while True:
+                page = fin.read(PAGE_SIZE)
+                if len(page) < PAGE_SIZE:  # 与原实现一致：尾部不足一页忽略
+                    break
+                if p == 0:
+                    salt = page[:SALT_SIZE]
+                    enc_key, auth_key = _derive_keys(key, salt)
+                page_num = p + 1
+                start = SALT_SIZE if p == 0 else 0
+                payload = page[start:end]
+                iv = page[end:end + IV_SIZE]
+                stored_mac = page[end + IV_SIZE:end + IV_SIZE + HMAC_SIZE]
 
-    n_pages = len(data) // PAGE_SIZE
-    plain = bytearray()
-    for p in range(n_pages):
-        page = data[p * PAGE_SIZE:(p + 1) * PAGE_SIZE]
-        page_num = p + 1
-        start = SALT_SIZE if p == 0 else 0
-        end = PAGE_SIZE - RESERVE  # 4016
-        payload = page[start:end]
-        base = end
-        iv = page[base:base + IV_SIZE]
-        stored_mac = page[base + IV_SIZE:base + IV_SIZE + HMAC_SIZE]
+                calc = hmac.new(auth_key, payload + iv + struct.pack("<I", page_num),
+                                hashlib.sha512).digest()
+                if not hmac.compare_digest(calc, stored_mac):
+                    raise ValueError(f"HMAC 校验失败（第 {p} 页）——密钥与该库不匹配")
 
-        calc = hmac.new(auth_key, payload + iv + struct.pack("<I", page_num),
-                        hashlib.sha512).digest()
-        if not hmac.compare_digest(calc, stored_mac):
-            raise ValueError(f"HMAC 校验失败（第 {p} 页）——密钥与该库不匹配")
-
-        dec = AES.new(enc_key, AES.MODE_CBC, iv=iv).decrypt(payload)
-        if p == 0:
-            dec = SQLITE_MAGIC + dec  # 第 1 页前 16 字节被 salt 占用，回填魔数
-        plain += dec
-        plain += b"\x00" * RESERVE  # 补回每页 80 字节保留区，凑成 4096 逻辑页
-
-    out_path.write_bytes(bytes(plain))
+                dec = AES.new(enc_key, AES.MODE_CBC, iv=iv).decrypt(payload)
+                if p == 0:
+                    dec = SQLITE_MAGIC + dec  # 第 1 页前 16 字节被 salt 占用，回填魔数
+                fout.write(dec)
+                fout.write(b"\x00" * RESERVE)  # 补回 80 字节保留区，凑成 4096 逻辑页
+                p += 1
+    except Exception:
+        out_path.unlink(missing_ok=True)
+        raise
     return out_path
 
 def key_matches_wechat(db_path: str | Path, key: bytes) -> bool:

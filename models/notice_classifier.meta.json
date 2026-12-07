@@ -1,0 +1,64 @@
+{
+  "trained_at": "2026-11-25T18:47:40",
+  "sklearn_version": "1.9.1",
+  "n_samples": 528,
+  "n_positive": 147,
+  "n_negative": 381,
+  "n_train": 198,
+  "n_calibration": 198,
+  "n_test": 132,
+  "sources": [
+    "llm",
+    "backfill",
+    "feedback"
+  ],
+  "features": {
+    "analyzer": "char",
+    "ngram_range": [
+      1,
+      3
+    ],
+    "min_df": 2,
+    "max_features": 60000
+  },
+  "c": 8.0,
+  "class_weight": "balanced",
+  "metrics": {
+    "n_test": 132,
+    "accuracy": 0.9242,
+    "negative": {
+      "precision": 0.957,
+      "recall": 0.9368,
+      "f1": 0.9468
+    },
+    "positive": {
+      "precision": 0.8462,
+      "recall": 0.8919,
+      "f1": 0.8684
+    },
+    "confusion_matrix": {
+      "tn": 89,
+      "fp": 6,
+      "fn": 4,
+      "tp": 33
+    }
+  },
+  "thresholds": {
+    "drop_below": 0.185,
+    "direct_above": null
+  },
+  "drop_zone_verification": {
+    "threshold": 0.185,
+    "n_pos": 37,
+    "n_neg": 95,
+    "kept_pos": 36,
+    "dropped_pos": 1,
+    "dropped_neg": 76,
+    "drop_zone_recall": 0.973,
+    "neg_drop_rate": 0.8,
+    "target_recall": 0.95,
+    "passed": true,
+    "split": "阈值由校准集选定，在独立验证集上核实（两集不重叠）"
+  },
+  "note": "direct_above 默认关闭；直通只能用规则兜底抽取，会牺牲结构化质量"
+}

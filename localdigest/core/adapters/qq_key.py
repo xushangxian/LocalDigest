@@ -295,6 +295,10 @@ def capture_qq_key(cache_path: str = "data/qq_key.dpapi",
     qq_procs_seen = False
     last_note = 0.0
 
+    # 轮询退避：没有 QQ 进程时全量枚举系统进程没有必要每秒两次；
+    # 挂载失败后的 pid 也已进 failed 集合，同样不需要高频重试。
+    # 拿到密钥后的 3 秒去重窗口保持 0.5s，避免拖慢正常取钥。
+    idle_poll = 2.0
     while time.time() < deadline:
         try:
             procs = frida.get_local_device().enumerate_processes()
@@ -356,7 +360,8 @@ def capture_qq_key(cache_path: str = "data/qq_key.dpapi",
             emit("收到密钥，再收集 3 秒去重…")
         if first_hit is not None and time.time() - first_hit >= 3.0:
             break
-        time.sleep(0.5)
+        # 未捕获时低频轮询；已捕获进入去重窗口时恢复 0.5s。
+        time.sleep(0.5 if first_hit is not None else idle_poll)
 
     for s in scripts:
         try:

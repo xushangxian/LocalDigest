@@ -22,7 +22,7 @@ import ctypes
 from ctypes import wintypes
 from pathlib import Path
 
-from PySide6.QtCore import QObject, Qt, Signal
+from PySide6.QtCore import QObject, QTimer, Qt, Signal
 from PySide6.QtGui import QColor, QIcon, QPainter, QPixmap, QWindow
 from PySide6.QtQml import QQmlEngine
 from PySide6.QtQuick import QQuickView
@@ -54,16 +54,17 @@ HTTOPLEFT, HTTOPRIGHT, HTBOTTOMLEFT, HTBOTTOMRIGHT = 13, 14, 16, 17
 RESIZE_BORDER = 8
 
 
-def _make_icon() -> QIcon:
-    """应用图标（窗口 / 任务栏）。从打包内的 app.ico 加载，失败回退绘制。"""
-    ico = QML_DIR / "app.ico"
+def _make_icon(file_name: str | None = None) -> QIcon:
+    """应用图标（窗口 / 任务栏）。file_name 为 qml 目录下的 ico 文件名；
+    不传则取默认暖竹青。资源缺失时回退绘制。"""
+    ico = QML_DIR / (file_name or "app.ico")
     if ico.is_file():
         icon = QIcon(str(ico))
         if not icon.isNull():
             return icon
     # 回退：资源缺失时画一个同品牌色的圆角方底（不至于退回默认 Qt 图标）
     pm = QPixmap(64, 64)
-    pm.fill(QColor(14, 165, 233))
+    pm.fill(QColor("#3A5D88"))  # 晴湖蓝（默认主题）
     p = QPainter(pm)
     p.setRenderHint(QPainter.Antialiasing)
     p.setBrush(QColor("white"))
@@ -154,7 +155,12 @@ class QmlWindow(QQuickView):
         from PySide6.QtCore import QSize
 
         self.setMinimumSize(QSize(720, 480))
-        self.setIcon(_make_icon())
+        self._backend = backend
+        # 启动图标按设置里的主题取（loadSettings 在设置页打开时才跑，
+        # 这里直接读 backend 初始 theme；Backend 构造时已从 facade 回填）。
+        self.setIcon(_make_icon(backend.windowIconFile))
+        # 主题切换时同步任务栏图标（QML 侧 logo 走 Theme.logoSource 绑定）
+        backend.appearanceChanged.connect(self._on_appearance_changed)
 
         engine: QQmlEngine = self.engine()
         engine.addImportPath(str(QML_DIR.parent))
@@ -177,6 +183,16 @@ class QmlWindow(QQuickView):
         # 最大化状态由 visibilityChanged 驱动 QML（不依赖 backend 自己发信号）
         self.visibilityChanged.connect(self._on_visibility)
 
+        # 审批未读角标 + token 台账：定时把后台状态同步到 QML。
+        # QML 侧只读 bridge 属性，不主动查库；后台扫描产生新审批/token 消耗后
+        # 靠这个定时器让角标与 AI 调试页的按层 token 数字及时更新。
+        backend.refreshPendingCount()
+        backend.refreshUsage()
+        self._status_timer = QTimer(self)
+        self._status_timer.timeout.connect(backend.refreshPendingCount)
+        self._status_timer.timeout.connect(backend.refreshUsage)
+        self._status_timer.start(5000)
+
     @staticmethod
     def _qml_url(name: str):
         from PySide6.QtCore import QUrl
@@ -190,12 +206,28 @@ class QmlWindow(QQuickView):
             return handled
         return super().nativeEvent(event_type, message)
 
+    def _on_appearance_changed(self) -> None:
+        """主题/外观切换：任务栏图标跟着换（QML 侧 logo 由 Theme 绑定处理）。"""
+        try:
+            self.setIcon(_make_icon(self._backend.windowIconFile))
+        except Exception:  # noqa: BLE001 —— 图标切换失败不影响主题本身
+            pass
+
     # ---------------------------------------------------------- 最大化
     def _on_visibility(self) -> None:
         is_max = self.visibility() == QWindow.Maximized
         root = self.rootObject()
         if root is not None:
             root.setProperty("maximized", is_max)
+        # 窗口不可见（最小化/托盘）时停掉只服务于界面的状态轮询；
+        # 托盘提醒的定时器在 DesktopNotifier 里，不受影响，后台仍能通知。
+        timer = getattr(self, "_status_timer", None)
+        if timer is not None:
+            if self.isVisible() and self.visibility() != QWindow.Minimized:
+                if not timer.isActive():
+                    timer.start(5000)
+            else:
+                timer.stop()
         self.maximizedChanged.emit(is_max)
 
     def is_maximized(self) -> bool:
@@ -263,8 +295,13 @@ class DesktopNotifier(QObject):
             or self._window.visibility() == QWindow.Minimized
 
     def _check_pending(self) -> None:
+        # 复用 QmlWindow._status_timer 已刷新的 pendingCount，不再单独查库：
+        # 原实现每 5s 额外做一次 pending_count() SQL，与角标刷新重复。
+        # backend 在窗口构造时已同步一次真实值，基线不会从 0 误报。
         try:
-            n = int(self._facade.pending_count() or 0)
+            backend = getattr(self._window, "backend", None)
+            n = int(backend.pendingCount) if backend is not None \
+                else int(self._facade.pending_count() or 0)
         except Exception:  # noqa: BLE001
             return
         cfg = self._notify_config()

@@ -20,12 +20,14 @@ from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 
 # ---- 正则 ------------------------------------------------------------------
-DATE_RE = re.compile(r"(\d{1,2})\s*[月/]\s*(\d{1,2})\s*[日号]?")
-# 「X号」单独出现（如「原定5号改为8号」里没有「月」）
+# 支持「5月14日」「5/14」「2-16」「5－14」（全角横线）四种绝对日期写法。
+DATE_RE = re.compile(r"(\d{1,2})\s*[月/\-－]\s*(\d{1,2})\s*[日号]?")
+# 「X号」单独出现（如「原定5号改为8号」「截止时间27日」里没有「月」）
 DAY_ONLY_RE = re.compile(r"(?<!\d)(\d{1,2})\s*[日号](?!\s*\d)")
 REL_DAY_RE = re.compile(
     r"今天|明天|后天|大后天|本周[一二三四五六日天]|下周[一二三四五六日天]|"
-    r"下个月|下月|本月底|这个月底|月底|月末")
+    r"下个月|下月|本月底|这个月底|月底|月末|"
+    r"本周末|这周末|这个周末|周末|下周末")
 MONTH_END_RE = re.compile(r"本月底|这个月底|月底|月末")
 NEXT_MONTH_DAY_RE = re.compile(r"(下个月|下月)\s*(\d{1,2})\s*[日号]?")
 _WEEK_RE = re.compile(r"(本|下)周([一二三四五六日天])")
@@ -147,6 +149,18 @@ def _resolve_date(text: str, send: datetime):
             d = base + timedelta(days=2)
         elif TOMORROW_RE.search(word):
             d = base + timedelta(days=1)
+        elif "周末" in word:
+            # 「本周末/这周末/周末」= 本周六（已过则下周六）；
+            # 「下周末」= 下周六。发送日 2026-05-14(周四) → 本周末 2026-05-16(周六)。
+            monday = base - timedelta(days=base.weekday())
+            saturday_offset = 5  # 周一=0 → 周六=5
+            base_sat = monday + timedelta(days=saturday_offset)
+            if word == "下周末":
+                d = base_sat + timedelta(days=7)
+            elif base_sat <= base:  # 周六/周日发「本周末」→ 顺延到下周
+                d = base_sat + timedelta(days=7)
+            else:
+                d = base_sat
         elif "周" in word:
             wm = _WEEK_RE.search(word)
             if not wm:
@@ -184,17 +198,27 @@ def _resolve_date(text: str, send: datetime):
                 return None, m.group(0), 0.2, "跨年日期非法", is_change
         return cand, m.group(0), 0.95, "绝对日期", is_change
 
-    # 4) 仅 X号（改期上下文里常见「原定5号改为8号」）
+    # 4) 仅 X号/日
+    #   - 改期上下文（「原定5号改为8号」）：取最后一个，置信 0.6；
+    #   - 普通上下文（「截止时间27日」）：也解析，但置信降到 0.5 并标「需核对」。
+    #     过去日期自动滚到下个月（例：9-28 说「27日」→ 10-27）。
     day_only = list(DAY_ONLY_RE.finditer(text))
-    if day_only and is_change:
-        m = day_only[-1]
+    if day_only:
+        m = day_only[-1] if is_change else day_only[0]
         day = int(m.group(1))
-        # 取发送月或下一个合法月
+        if not (1 <= day <= 31):
+            return None, m.group(0), 0.2, "日号非法", is_change
         for offset in (0, 1):
             yy = send.year + (send.month - 1 + offset) // 12
             mm = (send.month - 1 + offset) % 12 + 1
-            if 1 <= day <= _month_range(yy, mm)[1]:
-                return date(yy, mm, day), m.group(0), 0.6, "仅日号(改期)", is_change
+            if not (1 <= day <= _month_range(yy, mm)[1]):
+                continue
+            cand = date(yy, mm, day)
+            # 非改期且日期已过去 → 取下个月
+            if not is_change and cand < base and offset == 0:
+                continue
+            conf = 0.6 if is_change else 0.5
+            return cand, m.group(0), conf, ("仅日号(改期)" if is_change else "仅日号(需核对)"), is_change
         return None, m.group(0), 0.2, "日号非法", is_change
 
     return None, "", 0.0, "未识别到日期", is_change

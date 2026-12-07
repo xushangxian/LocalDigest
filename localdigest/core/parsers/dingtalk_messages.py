@@ -151,13 +151,16 @@ def content_text(ctype: int, cjson: str) -> str:
 
 
 def parse_dingtalk_message(row, conv_title: str, users: dict,
-                           cur_uid: int) -> Message | None:
+                           cur_uid: int,
+                           image_paths: tuple[str, ...] = ()) -> Message | None:
     """把一行钉钉消息解析成统一 Message；无法识别的返回 None。
 
     - ``row``：sqlite3.Row，含 mid/cid/senderId/contentType/content/createdAt。
     - ``conv_title``：会话显示名（单聊解析为对方昵称，群聊为群标题）。
     - ``users``：uid → {name, nick, real} 映射（ sender 昵称用）。
     - ``cur_uid``：当前登录用户 uid（判断 is_me / 单聊方向用）。
+    - ``image_paths``：该消息在 ``im_image_info`` 中登记的本地图片路径，
+      供内嵌图 OCR 直接读取（显示尺寸不等于真实像素，不能只靠尺寸猜）。
     """
     try:
         ctype = int(row["contentType"] or 0)
@@ -212,6 +215,7 @@ def parse_dingtalk_message(row, conv_title: str, users: dict,
         media_name=image_name or (f"{ctype_name}" if media_kind else ""),
         media_path=media_path,
         inline_w=inline_w, inline_h=inline_h,
+        media_candidates=tuple(p for p in (image_paths or ()) if p and Path(p).is_file()),
     )
 
 

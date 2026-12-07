@@ -42,7 +42,8 @@ def scan_once(msg_db_path: str | Path,
               only_peers: set[str] | None = None,
               min_time: int | None = None,
               messages: Iterable[Message] | None = None,
-              media_signature: str = "") -> ScanResult:
+              media_signature: str = "",
+              on_state: Callable[[Message, str], None] | None = None) -> ScanResult:
     """扫描一遍明文消息库，对新/变化的消息调用 ``handler``（幂等，可反复调用）。
 
     ``handler`` 内部无需关心去重；扫描完后由自身调用 ``store.mark_analyzed`` 落状态。
@@ -62,6 +63,11 @@ def scan_once(msg_db_path: str | Path,
         last_msg_id = max(last_msg_id, msg.msg_id)
         state = (store.record(msg, media_signature) if accepts_sig
                  else store.record(msg))
+        if on_state is not None:
+            try:
+                on_state(msg, state)
+            except Exception:  # noqa: BLE001 —— 诊断回调绝不影响判定
+                pass
         if state in ("new", "changed", "pending"):
             pending += 1
             if handler is not None:

@@ -8,6 +8,7 @@ Item {
     id: root
 
     property var bridge
+    signal openMonitorSettings()
     property string pendingSearch: ""
     property int pendingDeleteRow: -1
     property string pendingDeleteTitle: ""
@@ -30,7 +31,7 @@ Item {
             AppButton {
                 text: "新建任务"
                 variant: "primary"
-                textColor: "#FFFFFF"
+                textColor: Theme.accentText
                 onClicked: sheet.openNew()
             }
         }
@@ -46,6 +47,7 @@ Item {
                     { key: "today", label: "今天" },
                     { key: "week", label: "本周" },
                     { key: "overdue", label: "逾期" },
+                    { key: "active", label: "未完成" },
                     { key: "all", label: "全部" },
                     { key: "done", label: "已完成" }
                 ]
@@ -149,6 +151,8 @@ Item {
 
                 delegate: TaskItem {
                     animate: list.count <= 80
+                    // 待办页 index 即 todo 列表行号，可查多对多来源；日历页语义不同不传。
+                    bridge: root.bridge
                     onDoneToggled: (row, done) => {
                         if (root.bridge) root.bridge.setTodoDone(row, done)
                     }
@@ -269,6 +273,7 @@ Item {
     // ------------------------------------------------------------ 空状态文案
     function emptyKind() {
         if (!root.bridge) return "loading"
+        if (root.bridge.monitorScopeEmpty) return "scope"
         if (root.bridge.todoSearch !== "") return "search"
         if (root.bridge.todoView === "done") return "done"
         if (root.bridge.todoView === "active") return "active"
@@ -277,16 +282,18 @@ Item {
 
     function emptyTitle() {
         switch (emptyKind()) {
+        case "scope": return "还没有选择要监听的会话"
         case "search": return "没有找到匹配的任务"
         case "done": return "还没有已完成的任务"
-        case "active": return "暂无进行中的任务"
-        case "loading": return "加载中…"
-        default: return "暂无任何任务"
+        case "active": return "篓子还空着，等消息游进来～"
+        case "loading": return "小鱼正在捞消息…"
+        default: return "篓子还空着，等消息游进来～"
         }
     }
 
     function emptyDescription() {
         switch (emptyKind()) {
+        case "scope": return "勾选会话并保存后，才会开始抽取待办。"
         case "search": return "换个关键词，或清除搜索条件。"
         case "done": return "完成任务后会出现在这里。"
         case "active": return "新建一个任务，或切到「全部」查看历史。"
@@ -297,6 +304,7 @@ Item {
 
     function emptyActionText() {
         switch (emptyKind()) {
+        case "scope": return "去勾选会话"
         case "search": return "清除搜索"
         case "done": return "查看进行中"
         case "active": return "新建任务"
@@ -308,7 +316,9 @@ Item {
     function handleEmptyAction() {
         if (!root.bridge) return
         var kind = emptyKind()
-        if (kind === "search") {
+        if (kind === "scope") {
+            root.openMonitorSettings()
+        } else if (kind === "search") {
             searchBox.text = ""
             root.pendingSearch = ""
             root.bridge.applyTodosFilter(root.bridge.todoView, "")

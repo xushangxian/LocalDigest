@@ -269,25 +269,27 @@ Item {
                 opacity: card.expanded ? 1 : 0
                 Behavior on opacity { NumberAnimation { duration: Theme.durationBase } }
 
-                Text {
+                // 要点里的报名/详情链接渲染成可点击超链接：单击打开浏览器，
+                // 右键复制，文字也可选中复制（LinkText）。
+                LinkText {
                     visible: card.note !== ""
                     width: parent.width
                     text: "要点  " + card.note
                     color: Theme.muted
-                    font.family: Theme.fontFamily
-                    font.pixelSize: Theme.fontSizeSmall
-                    wrapMode: Text.WordWrap
-                    textFormat: Text.PlainText
+                    fontPixelSize: Theme.fontSizeSmall
+                    onLinkActivated: (url) => { if (card.bridge) card.bridge.openUrl(url) }
+                    onLinkCopied: (url) => { if (card.bridge) card.bridge.copyText(url) }
                 }
-                Text {
+                // 原文里的报名/表单链接同样渲染成可点击超链接：单击用默认
+                // 浏览器打开，右键复制；不再需要手动选中粘贴。
+                LinkText {
                     visible: card.sourceText !== ""
                     width: parent.width
                     text: "原文  " + card.sourceSender + "：" + card.sourceText
                     color: Theme.faint
-                    font.family: Theme.fontFamily
-                    font.pixelSize: Theme.fontSizeSmall
-                    wrapMode: Text.WordWrap
-                    textFormat: Text.PlainText
+                    fontPixelSize: Theme.fontSizeSmall
+                    onLinkActivated: (url) => { if (card.bridge) card.bridge.openUrl(url) }
+                    onLinkCopied: (url) => { if (card.bridge) card.bridge.copyText(url) }
                 }
                 Text {
                     visible: card.sourceGroup !== ""

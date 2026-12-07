@@ -50,17 +50,78 @@ def _account_clause(conn) -> tuple[str, tuple]:
     return f" AND (account IN ({ph}) OR account='')", tuple(keys)
 
 
-def pending_queue(limit: int = 200) -> list[dict]:
-    """待审批的判定列表（最新在前）。"""
+def pending_queue(limit: int = 200, include_low_relevance: bool = False) -> list[dict]:
+    """待审批的判定列表（最新在前）。
+
+    P0-13：默认过滤「低相关」项（identity_relevance=unrelated 或
+    suggest_action=ignore）——这类是 LLM 判定明确与我无关/建议忽略的噪音，
+    不进默认审批列表，但记录仍在库里（不物理丢弃，避免误删真实待办）。
+    需要查看时传 ``include_low_relevance=True``（GUI 的「显示低相关」开关）。
+
+    老库缺 identity_relevance/suggest_action 列时自动跳过过滤（保持旧行为）。
+    """
     conn = _conn()
     try:
         clause, params = _account_clause(conn)
+        low_clause = ""
+        if not include_low_relevance:
+            cols = {r[1] for r in conn.execute("PRAGMA table_info(analysis_log)")}
+            conds = []
+            if "identity_relevance" in cols:
+                conds.append("IFNULL(identity_relevance,'')!='unrelated'")
+            if "suggest_action" in cols:
+                conds.append("IFNULL(suggest_action,'')!='ignore'")
+            if conds:
+                low_clause = " AND " + " AND ".join(conds)
         rows = conn.execute(
-            "SELECT * FROM analysis_log WHERE result='pending_approval'" + clause +
+            "SELECT * FROM analysis_log WHERE result='pending_approval'" + low_clause +
+            clause + " ORDER BY analyzed_at DESC LIMIT ?",
+            (*params, limit),
+        ).fetchall()
+        return [dict(r) for r in rows]
+    finally:
+        conn.close()
+
+
+def needs_review_queue(limit: int = 200) -> list[dict]:
+    """P0-6：变更待人工恢复列表。
+
+    这些是「用户曾拒绝/屏蔽、对方改了正文」的通知，不自动重建审批，
+    由用户在此决定是否恢复。result='needs_review' 不在审批态集合，
+    不会被扫描循环当成待审批项反复处理。
+    """
+    config.ensure_dirs()
+    conn = sqlite3.connect(Path(config.data_dir) / "digest.sqlite3")
+    conn.row_factory = sqlite3.Row
+    try:
+        clause, params = _account_clause(conn)
+        rows = conn.execute(
+            "SELECT * FROM analysis_log WHERE result='needs_review'" + clause +
             " ORDER BY analyzed_at DESC LIMIT ?",
             (*params, limit),
         ).fetchall()
         return [dict(r) for r in rows]
+    except sqlite3.OperationalError:
+        return []
+    finally:
+        conn.close()
+
+
+def filtered_queue(limit: int = 200) -> list[dict]:
+    """规则层确定丢弃的消息审计列表（只读，不可审批）。"""
+    config.ensure_dirs()
+    conn = sqlite3.connect(Path(config.data_dir) / "digest.sqlite3")
+    conn.row_factory = sqlite3.Row
+    try:
+        clause, params = _account_clause(conn)
+        rows = conn.execute(
+            "SELECT * FROM analysis_log WHERE result='rule_dropped'" + clause +
+            " ORDER BY analyzed_at DESC LIMIT ?",
+            (*params, limit),
+        ).fetchall()
+        return [dict(r) for r in rows]
+    except sqlite3.OperationalError:
+        return []
     finally:
         conn.close()
 
@@ -132,8 +193,71 @@ def _approve_correction(conn, row, message_key: str, target_id: str,
     except Exception:  # noqa: BLE001 —— 老库无历史表则忽略
         pass
     conn.commit()
+    _notify_todo_change(target_id, "upsert")
     return {"ok": True, "todo_id": target_id, "title": row["title"],
             "updated": True, "old_due": old_due, "new_due": new_due}
+
+
+def _approve_modification(conn, row, message_key: str, target_id: str,
+                          acct: str) -> dict | None:
+    """批准一条「修改」判定：更新原待办的标题/要点/时间，不新建。
+
+    与改期路径的区别：修改可能同时改变标题与要点，而不只是截止时间；
+    新消息原文同样追加进证据链，便于回溯。目标已被删除则返回 None，
+    由 approve() 退回普通建新路径，不丢判定。
+    """
+    from localdigest.llm.pipeline import _append_change_note
+
+    todo = conn.execute(
+        "SELECT id, title, due_at, note FROM todos WHERE id=? AND removed=0",
+        (target_id,)).fetchone()
+    if todo is None:
+        return None
+
+    import time as _time
+    try:
+        from datetime import datetime
+        msg_time = datetime.fromisoformat(
+            row["analyzed_at"].replace("Z", "+00:00")).timestamp()
+    except Exception:  # noqa: BLE001
+        msg_time = _time.time()
+
+    base = todo["note"] or ""
+    fresh = (row["note"] or "").strip()
+    if fresh and fresh not in base:
+        base = f"{fresh}；{base}".strip("；")
+    new_note = _append_change_note(
+        base, todo["due_at"], row["due_at"] or None,
+        source_text=row["content"] or "", msg_time=msg_time)
+    new_title = (row["title"] or "").strip() or (todo["title"] or "")
+
+    conn.execute(
+        "UPDATE todos SET title=?, due_at=?, note=?, updated_at=datetime('now') "
+        "WHERE id=?",
+        (new_title, row["due_at"] or None, new_note, target_id))
+    conn.execute(
+        "UPDATE analysis_log SET result='approved', todo_id=? WHERE message_key=?",
+        (target_id, message_key))
+    try:
+        conn.execute(
+            "INSERT INTO todo_message_links(todo_id, message_key, account, role) "
+            "VALUES (?,?,?,'correction')",
+            (target_id, message_key, acct))
+    except Exception:  # noqa: BLE001 —— 老库无表则跳过
+        pass
+    conn.commit()
+    _notify_todo_change(target_id, "upsert")
+    return {"ok": True, "todo_id": target_id, "title": new_title,
+            "updated": True, "modification": True}
+
+
+def _notify_todo_change(todo_id: str, action: str = "upsert") -> None:
+    """CalDAV/推送钩子；同步层未注册时零副作用。"""
+    try:
+        from localdigest.sync.hooks import notify
+        notify(todo_id, action)
+    except Exception:  # noqa: BLE001
+        pass
 
 
 def approve(message_key: str, title: str | None = None) -> dict:
@@ -167,9 +291,25 @@ def approve(message_key: str, title: str | None = None) -> dict:
                 return result
             # 目标待办已不存在 → 落到下面的普通建新路径
 
+        # ---- 修改关联项：批准 = 更新原待办（标题/要点/时间），不新建 ----------
+        change_type = str(row["change_type"] or "") if "change_type" in keys else ""
+        mod_target = (row["target_key"] if "target_key" in keys else None)
+        if change_type == "modification" and mod_target:
+            result = _approve_modification(conn, row, message_key, mod_target, acct)
+            if result is not None:
+                return result
+            # 目标待办已不存在 → 落到下面的普通建新路径
+
         # 用户已删除这条内容 → 不再识别
-        if rh and conn.execute(
-                "SELECT 1 FROM blocked_hashes WHERE request_hash=?", (rh,)).fetchone():
+        # P0-7：双读——措辞漂移后 request_hash 变化，用消息身份（message_key 的 base）兜底
+        try:
+            from localdigest.llm.pipeline import _is_blocked
+            _base = message_key.split("#", 1)[0]
+            _blocked = _is_blocked(conn, rh, _base)
+        except Exception:  # noqa: BLE001 —— 双读失败退回原精确匹配
+            _blocked = bool(rh and conn.execute(
+                "SELECT 1 FROM blocked_hashes WHERE request_hash=?", (rh,)).fetchone())
+        if _blocked:
             conn.execute("UPDATE analysis_log SET result='blocked' WHERE message_key=?", (message_key,))
             conn.commit()
             return {"ok": True, "blocked": True}
@@ -249,7 +389,19 @@ def approve(message_key: str, title: str | None = None) -> dict:
         conn.execute(
             "UPDATE analysis_log SET result='approved', todo_id=? WHERE message_key=?",
             (tid, message_key))
+        # P2-E：多对多溯源（旁路，异常全吞，老库无表自动跳过）
+        try:
+            from localdigest.todos.store import link_todo_message
+            link_todo_message(conn, tid, message_key, acct, "source")
+            # 名单派生项在送审时把「原通知」挂在审批 key 上（role=evidence），
+            # 批准时统一迁到真实 todo_id，否则详情按 todo_id 查会丢这条来源。
+            conn.execute(
+                "UPDATE OR IGNORE todo_message_links SET todo_id=? WHERE todo_id=?",
+                (tid, message_key))
+        except Exception:  # noqa: BLE001
+            pass
         conn.commit()
+        _notify_todo_change(tid, "upsert")
         return {"ok": True, "todo_id": tid, "title": final_title}
     finally:
         conn.close()

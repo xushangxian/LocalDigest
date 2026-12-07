@@ -21,6 +21,15 @@ def _conn() -> sqlite3.Connection:
     return conn
 
 
+def _notify_change(todo_id: str, action: str) -> None:
+    """CalDAV/推送钩子：默认无回调，零副作用。"""
+    try:
+        from localdigest.sync.hooks import notify
+        notify(todo_id, action)
+    except Exception:  # noqa: BLE001 —— 同步层缺失或异常不能影响业务写库
+        pass
+
+
 def get_todos(view: str = "all", limit: int = 500, offset: int = 0,
               account: str | None = None) -> list[dict]:
     """account 为空 = 全部账号；传账号 key（如 qq:123）= 只看该账号的待办。"""
@@ -62,7 +71,9 @@ def create_todo(data: dict) -> dict:
              data.get("category", "other"), data.get("importance", "mid"), account))
         conn.commit()
         row = conn.execute("SELECT * FROM todos WHERE id=?", (tid,)).fetchone()
-        return dict(row)
+        result = dict(row)
+        _notify_change(tid, "upsert")
+        return result
     finally:
         conn.close()
 
@@ -80,7 +91,10 @@ def update_todo(todo_id: str, data: dict) -> dict | None:
                 (*fields.values(), todo_id))
             conn.commit()
         row = conn.execute("SELECT * FROM todos WHERE id=?", (todo_id,)).fetchone()
-        return dict(row) if row else None
+        result = dict(row) if row else None
+        if fields:
+            _notify_change(todo_id, "upsert")
+        return result
     finally:
         conn.close()
 
@@ -102,7 +116,9 @@ def _set_done(todo_id: str, done: bool) -> dict | None:
             conn.execute("UPDATE todos SET done=0, done_at=NULL WHERE id=?", (todo_id,))
         conn.commit()
         row = conn.execute("SELECT * FROM todos WHERE id=?", (todo_id,)).fetchone()
-        return dict(row) if row else None
+        result = dict(row) if row else None
+        _notify_change(todo_id, "upsert")
+        return result
     finally:
         conn.close()
 
@@ -110,15 +126,28 @@ def _set_done(todo_id: str, done: bool) -> dict | None:
 def delete_todo(todo_id: str) -> None:
     conn = _conn()
     try:
-        row = conn.execute("SELECT request_hash FROM todos WHERE id=?", (todo_id,)).fetchone()
+        row = conn.execute(
+            "SELECT request_hash, source_message_key FROM todos WHERE id=?",
+            (todo_id,)).fetchone()
         conn.execute(
             "UPDATE todos SET removed=1, removed_at=datetime('now') WHERE id=?", (todo_id,))
-        # 记录正文哈希 → 之后 AI 不再识别这条内容（删除即屏蔽）
-        if row and row["request_hash"]:
-            conn.execute(
-                "INSERT OR IGNORE INTO blocked_hashes (request_hash, created_at) "
-                "VALUES (?, datetime('now'))", (row["request_hash"],))
+        # P0-7：删除即屏蔽。同时记录正文哈希 + 稳定消息身份，
+        # 模型改标题后 request_hash 漂移，靠 source_message_key 仍能屏蔽。
+        if row and (row["request_hash"] or row["source_message_key"]):
+            try:
+                conn.execute(
+                    "INSERT OR IGNORE INTO blocked_hashes "
+                    "(request_hash, source_message_key, created_at) "
+                    "VALUES (?,?, datetime('now'))",
+                    (row["request_hash"], row["source_message_key"]))
+            except sqlite3.OperationalError:
+                # 老库缺列：退回只写 request_hash
+                if row["request_hash"]:
+                    conn.execute(
+                        "INSERT OR IGNORE INTO blocked_hashes (request_hash, created_at) "
+                        "VALUES (?, datetime('now'))", (row["request_hash"],))
         conn.commit()
+        _notify_change(todo_id, "delete")
     finally:
         conn.close()
 
@@ -134,17 +163,35 @@ def edit_todo(todo_id: str, data: dict) -> dict | None:
 def _record_feedback(rh: str, data: dict, updated: dict) -> None:
     conn = _conn()
     try:
-        conn.execute(
-            "INSERT INTO feedback (request_hash, title, note, category, importance, due_at, updated_at) "
-            "VALUES (?,?,?,?,?,?,datetime('now')) "
-            "ON CONFLICT(request_hash) DO UPDATE SET "
-            "title=excluded.title, note=excluded.note, category=excluded.category, "
-            "importance=excluded.importance, due_at=excluded.due_at, updated_at=excluded.updated_at",
-            (rh, data.get("title", updated.get("title")),
-             data.get("note", updated.get("note")),
-             data.get("category", updated.get("category")),
-             data.get("importance", updated.get("importance")),
-             data.get("due_at", updated.get("due_at"))))
+        # P0-7：反馈同时记录稳定消息身份，模型改措辞后仍能按 source_message_key 命中
+        base = updated.get("source_message_key")
+        payload = (
+            rh, base,
+            data.get("title", updated.get("title")),
+            data.get("note", updated.get("note")),
+            data.get("category", updated.get("category")),
+            data.get("importance", updated.get("importance")),
+            data.get("due_at", updated.get("due_at")),
+        )
+        try:
+            conn.execute(
+                "INSERT INTO feedback "
+                "(request_hash, source_message_key, title, note, category, importance, due_at, updated_at) "
+                "VALUES (?,?,?,?,?,?,?,datetime('now')) "
+                "ON CONFLICT(request_hash) DO UPDATE SET "
+                "source_message_key=excluded.source_message_key, "
+                "title=excluded.title, note=excluded.note, category=excluded.category, "
+                "importance=excluded.importance, due_at=excluded.due_at, updated_at=excluded.updated_at",
+                payload)
+        except sqlite3.OperationalError:
+            # 老库缺列：退回原 7 列写法
+            conn.execute(
+                "INSERT INTO feedback (request_hash, title, note, category, importance, due_at, updated_at) "
+                "VALUES (?,?,?,?,?,?,datetime('now')) "
+                "ON CONFLICT(request_hash) DO UPDATE SET "
+                "title=excluded.title, note=excluded.note, category=excluded.category, "
+                "importance=excluded.importance, due_at=excluded.due_at, updated_at=excluded.updated_at",
+                (rh, payload[2], payload[3], payload[4], payload[5], payload[6]))
         conn.commit()
     finally:
         conn.close()
@@ -165,26 +212,62 @@ def dedupe_agent_todos() -> int:
     """
     conn = _conn()
     try:
+        # 老库可能没有 source_message_key 列：用常量占位，别让清理功能整体崩。
+        cols = {r[1] for r in conn.execute("PRAGMA table_info(todos)")}
+        src_expr = "source_message_key" if "source_message_key" in cols else "''"
         rows = conn.execute(
-            "SELECT id, account, title, due_at, created_at FROM todos "
+            f"SELECT id, account, title, due_at, created_at, event_day, "
+            f"{src_expr} AS source_message_key FROM todos "
             "WHERE removed=0 AND id LIKE 'agent:%' "
             "ORDER BY created_at desc, id"
         ).fetchall()
         from localdigest.llm.pipeline import _same_event
 
+        def _signup_pair(a: dict, b: dict) -> bool:
+            """两阶段重复：报名提醒「X」与名单命中派生「参加：X」同活动日。"""
+            if not a.get("event_day") or a["event_day"] != b.get("event_day"):
+                return False
+            if a.get("account") != b.get("account"):
+                return False
+            ta, tb = a["title"], b["title"]
+            if ta.startswith("参加："):
+                return tb in ta or ta[3:] in tb
+            if tb.startswith("参加："):
+                return ta in tb or tb[3:] in ta
+            return False
+
         kept: list[dict] = []
         dup_ids: list[str] = []
         for r in rows:
             item = {"account": r["account"] or "", "title": r["title"] or "",
-                    "due_at": r["due_at"] or "", "id": r["id"]}
+                    "due_at": r["due_at"] or "", "id": r["id"],
+                    "event_day": r["event_day"] or "",
+                    "source": r["source_message_key"] or ""}
             same = next((k for k in kept
                          if k["account"] == item["account"]
-                         and k["due_at"] == item["due_at"]
-                         and _same_event(k, item)), None)
-            if same is not None:
-                dup_ids.append(r["id"])
-            else:
+                         # 不同来源消息的相同通知（如每天定时的晚自习请假）
+                         # 不是重复待办，不能在这里被隐藏。
+                         and not (k.get("source") and item["source"]
+                                  and k["source"] != item["source"])
+                         and (
+                             (k["due_at"] == item["due_at"]
+                              and _same_event(k, item))
+                             or _signup_pair(k, item)
+                         )), None)
+            if same is None:
                 kept.append(item)
+                continue
+            # 两阶段重复：优先保留「参加：活动」派生待办，移除报名提醒。
+            # rows 按 created_at desc，报名提醒通常更新 → 默认会误删派生待办，
+            # 这里显式纠正：当前是派生、kept 是报名提醒时互换。
+            if (_signup_pair(same, item)
+                    and item["title"].startswith("参加：")
+                    and not same["title"].startswith("参加：")):
+                dup_ids.append(same["id"])
+                kept.remove(same)
+                kept.append(item)
+            else:
+                dup_ids.append(r["id"])
         for tid in dup_ids:
             conn.execute(
                 "UPDATE todos SET removed=1, removed_at=datetime('now') WHERE id=?",
@@ -202,8 +285,11 @@ def dedupe_agent_todos() -> int:
         dup_pending: list[str] = []
         for r in pend:
             item = {"account": r["account"] or "", "title": r["title"] or "",
-                    "due_at": r["due_at"] or ""}
+                    "due_at": r["due_at"] or "",
+                    "source": (r["message_key"] or "").split("#", 1)[0]}
             if next((k for k in kept_p if k["account"] == item["account"]
+                     and not (k.get("source") and item["source"]
+                              and k["source"] != item["source"])
                      and k["due_at"] == item["due_at"] and _same_event(k, item)), None):
                 dup_pending.append(r["message_key"])
             else:

@@ -1,0 +1,5 @@
+# Radicale 权限规则：Tailscale 私有网络内，已通过 htpasswd 鉴权的用户可读写全部集合
+[localdigest]
+user = .+
+collection = .*
+permissions = RWrwotmspel

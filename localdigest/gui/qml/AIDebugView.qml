@@ -1,5 +1,6 @@
 pragma ComponentBehavior: Bound
 import QtQuick
+import QtQuick.Controls
 import QtQuick.Layouts
 
 // AI 调试工作台：模型配置条 + 通知分析 / 对话双栏 + 可折叠提示词编辑器。
@@ -21,6 +22,12 @@ Item {
     property string analyzeStatus: ""
     property bool analyzeBusy: false
     property bool analyzeError: false
+
+    // 附件阅读（拖放 / 选择）
+    property string attachmentPath: ""
+    property string attachmentName: ""
+    property bool attachmentBusy: false
+    property bool attachmentHot: false
 
     // 提示词
     property string promptText: ""
@@ -93,6 +100,15 @@ Item {
         root.messages = []
     }
 
+    // 拖入或选中的附件 → 后台抽取原文（不调 LLM），结果追加到通知框。
+    function readAttachment(source) {
+        if (!root.bridge || !source) return
+        root.attachmentPath = String(source)
+        root.attachmentBusy = true
+        root.analyzeError = false
+        root.bridge.readAttachment(root.attachmentPath, false)
+    }
+
     // 展开提示词后内容会向下长；自动滚到底部，避免编辑器藏在视口外。
     function togglePrompt() {
         root.promptExpanded = !root.promptExpanded
@@ -141,6 +157,21 @@ Item {
             root.analyzeError = true
             root.analyzeStatus = msg
         }
+        function onAttachmentReady(name, text) {
+            root.attachmentBusy = false
+            root.attachmentName = name
+            if (text !== "") {
+                root.contentText = root.contentText === "" ? text
+                                                           : root.contentText + "\n\n" + text
+            }
+            root.analyzeError = false
+            root.analyzeStatus = "已读取附件「" + name + "」（" + text.length + " 字），已追加到通知原文"
+        }
+        function onAttachmentFailed(msg) {
+            root.attachmentBusy = false
+            root.analyzeError = true
+            root.analyzeStatus = "附件读取失败：" + msg
+        }
         function onAiChatFinished(text) { root.finishLastBubble(text) }
         function onAiModelChanged() {
             if (root.promptText === "" && root.bridge) root.promptText = root.bridge.aiPrompt()
@@ -168,141 +199,176 @@ Item {
         }
 
         // ------------------------------------------------ 模型配置条
+        // 两行布局：上行模型身份/API 状态，下行 token 累计（始终可见）。
+        // 窄窗口下模型名、badge、连接状态都用省略号收敛，不再互相覆盖。
         Rectangle {
             id: modelBar
             objectName: "aiModelBar"
             Layout.fillWidth: true
-            Layout.preferredHeight: 56
+            Layout.preferredHeight: 82
             radius: Theme.radiusCard
             color: Theme.surface
             border.width: 1
             border.color: Theme.border
 
-            RowLayout {
+            ColumnLayout {
                 anchors.fill: parent
                 anchors.leftMargin: Theme.cardPadding
                 anchors.rightMargin: Theme.cardPadding
-                spacing: Theme.spacingMd
+                anchors.topMargin: 7
+                anchors.bottomMargin: 7
+                spacing: 4
 
-                Rectangle {
-                    Layout.preferredWidth: 34
-                    Layout.preferredHeight: 34
-                    radius: Theme.radiusControl
-                    color: Theme.accentSoft
-
-                    AppIcon {
-                        anchors.centerIn: parent
-                        name: "ai"
-                        color: Theme.accent
-                    }
-                }
-
-                ColumnLayout {
+                // 上行：模型身份 + 连接状态
+                RowLayout {
                     Layout.fillWidth: true
-                    Layout.minimumWidth: 0
-                    spacing: 2
+                    Layout.fillHeight: true
+                    spacing: Theme.spacingMd
 
-                    RowLayout {
+                    Rectangle {
+                        Layout.preferredWidth: 28
+                        Layout.preferredHeight: 28
+                        radius: Theme.radiusControl
+                        color: Theme.accentSoft
+
+                        AppIcon {
+                            anchors.centerIn: parent
+                            name: "ai"
+                            color: Theme.accent
+                        }
+                    }
+
+                    ColumnLayout {
                         Layout.fillWidth: true
-                        spacing: Theme.spacingSm
+                        Layout.minimumWidth: 0
+                        spacing: 1
+
+                        RowLayout {
+                            Layout.fillWidth: true
+                            spacing: Theme.spacingSm
+
+                            Text {
+                                Layout.fillWidth: true
+                                Layout.minimumWidth: 0
+                                text: root.bridge ? root.bridge.aiModelName : ""
+                                color: Theme.textMain
+                                font.family: Theme.fontFamily
+                                font.pixelSize: Theme.fontSizeBody
+                                font.weight: Theme.fontWeightSemibold
+                                elide: Text.ElideRight
+                            }
+                            AppBadge {
+                                visible: text !== ""
+                                text: root.bridge ? root.bridge.aiModelBadge : ""
+                                tone: "neutral"
+                                maxTextWidth: 128
+                            }
+                        }
 
                         Text {
-                            Layout.maximumWidth: 260
-                            text: root.bridge ? root.bridge.aiModelName : ""
-                            color: Theme.textMain
+                            Layout.fillWidth: true
+                            Layout.minimumWidth: 0
+                            text: root.bridge ? ("Endpoint · " + root.bridge.aiEndpoint) : ""
+                            color: Theme.faint
                             font.family: Theme.fontFamily
-                            font.pixelSize: Theme.fontSizeBody
-                            font.weight: Theme.fontWeightSemibold
-                            elide: Text.ElideRight
-                        }
-                        AppBadge {
-                            visible: text !== ""
-                            text: root.bridge ? root.bridge.aiModelBadge : ""
-                            tone: "neutral"
+                            font.pixelSize: Theme.fontSizeAux
+                            elide: Text.ElideMiddle
                         }
                     }
 
+                    Rectangle {
+                        Layout.preferredWidth: 1
+                        Layout.preferredHeight: 28
+                        color: Theme.border
+                    }
+
+                    ColumnLayout {
+                        Layout.preferredWidth: 116
+                        spacing: 1
+
+                        Text {
+                            text: "API 状态"
+                            color: Theme.faint
+                            font.family: Theme.fontFamily
+                            font.pixelSize: Theme.fontSizeCaption
+                        }
+                        RowLayout {
+                            Layout.fillWidth: true
+                            spacing: 6
+
+                            Rectangle {
+                                Layout.preferredWidth: 7
+                                Layout.preferredHeight: 7
+                                radius: 4
+                                color: root.connectionState === "ok" ? Theme.success
+                                     : root.connectionState === "fail" ? Theme.danger
+                                     : root.connectionState === "testing" ? Theme.warning
+                                     : Theme.subtle
+                            }
+                            AppBadge {
+                                text: root.connectionText()
+                                tone: root.connectionTone()
+                                maxTextWidth: 84
+                            }
+                        }
+                    }
+
+                    AppButton {
+                        objectName: "testConnectionButton"
+                        text: root.connectionState === "testing" ? "检测中…" : "检测连接"
+                        variant: "secondary"
+                        enabled: root.connectionState !== "testing"
+                        onClicked: {
+                            if (!root.bridge) return
+                            root.connectionState = "testing"
+                            root.connectionMessage = ""
+                            root.bridge.testCurrentAiConnection()
+                        }
+                    }
+                }
+
+                // 下行：token 消耗（按层拆分，含后台扫描；始终显示）
+                RowLayout {
+                    Layout.fillWidth: true
+                    Layout.preferredHeight: 16
+                    spacing: Theme.spacingSm
+
                     Text {
-                        Layout.fillWidth: true
-                        text: root.bridge ? ("Endpoint · " + root.bridge.aiEndpoint) : ""
-                        color: Theme.faint
+                        text: "TOKEN"
+                        color: Theme.accent
                         font.family: Theme.fontFamily
-                        font.pixelSize: Theme.fontSizeAux
-                        elide: Text.ElideMiddle
+                        font.pixelSize: Theme.fontSizeCaption
+                        font.weight: Theme.fontWeightSemibold
                     }
-                }
-
-                Rectangle {
-                    Layout.preferredWidth: 1
-                    Layout.preferredHeight: 34
-                    color: Theme.border
-                }
-
-                ColumnLayout {
-                    Layout.preferredWidth: 190
-                    spacing: 2
-
                     Text {
-                        text: "API 状态"
+                        objectName: "aiUsageLedgerText"
+                        Layout.fillWidth: true
+                        Layout.minimumWidth: 0
+                        text: root.bridge ? root.bridge.aiUsageLedgerText : ""
+                        color: Theme.textMain
+                        font.family: Theme.fontFamily
+                        font.pixelSize: Theme.fontSizeCaption
+                        elide: Text.ElideRight
+                        HoverHandler { id: usageHover }
+                        ToolTip.text: "本地模型与网络 API 的进程累计消耗（含后台扫描）"
+                        ToolTip.visible: usageHover.hovered && text !== ""
+                    }
+                    Text {
+                        objectName: "aiUsageText"
+                        Layout.maximumWidth: 220
+                        text: root.bridge ? root.bridge.aiUsageText : ""
                         color: Theme.faint
                         font.family: Theme.fontFamily
                         font.pixelSize: Theme.fontSizeCaption
-                    }
-                    RowLayout {
-                        Layout.fillWidth: true
-                        spacing: 6
-
-                        Rectangle {
-                            Layout.preferredWidth: 7
-                            Layout.preferredHeight: 7
-                            radius: 4
-                            color: root.connectionState === "ok" ? Theme.success
-                                 : root.connectionState === "fail" ? Theme.danger
-                                 : root.connectionState === "testing" ? Theme.warning
-                                 : Theme.subtle
-                        }
-                        AppBadge {
-                            text: root.connectionText()
-                            tone: root.connectionTone()
-                        }
-                    }
-                }
-
-                AppButton {
-                    objectName: "testConnectionButton"
-                    text: root.connectionState === "testing" ? "检测中…" : "检测连接"
-                    variant: "secondary"
-                    enabled: root.connectionState !== "testing"
-                    onClicked: {
-                        if (!root.bridge) return
-                        root.connectionState = "testing"
-                        root.connectionMessage = ""
-                        root.bridge.testCurrentAiConnection()
-                    }
-                }
-
-                ColumnLayout {
-                    visible: root.bridge && root.bridge.aiUsageText !== ""
-                    Layout.preferredWidth: 170
-                    spacing: 2
-
-                    Text {
-                        objectName: "aiUsageText"
-                        Layout.fillWidth: true
-                        text: root.bridge ? root.bridge.aiUsageText : ""
-                        color: Theme.textMain
-                        font.family: Theme.fontFamily
-                        font.pixelSize: Theme.fontSizeSmall
                         elide: Text.ElideRight
                     }
                     Text {
                         objectName: "aiUsageTotalText"
-                        Layout.fillWidth: true
+                        visible: text !== ""
                         text: root.bridge ? root.bridge.aiUsageTotalText : ""
                         color: Theme.faint
                         font.family: Theme.fontFamily
                         font.pixelSize: Theme.fontSizeCaption
-                        elide: Text.ElideRight
                     }
                 }
             }
@@ -432,6 +498,76 @@ Item {
                         placeholderText: "粘贴通知原文…"
                         text: root.contentText
                         onTextChanged: root.contentText = text
+                    }
+
+                    // 附件阅读：拖入 PDF / Word / Excel / 文本，抽取内容追加到通知框。
+                    // 全部本地解析，不走网络；「AI 摘要」才调用本地模型。
+                    Rectangle {
+                        id: attachBar
+                        objectName: "aiAttachmentBar"
+                        Layout.fillWidth: true
+                        Layout.preferredHeight: 38
+                        radius: Theme.radiusControl
+                        color: Theme.surface
+                        border.width: 1
+                        border.color: root.attachmentHot ? Theme.accent : Theme.border
+
+                        DropArea {
+                            anchors.fill: parent
+                            onEntered: if (drag.hasUrls) root.attachmentHot = true
+                            onExited: root.attachmentHot = false
+                            onDropped: {
+                                root.attachmentHot = false
+                                if (drag.urls.length > 0) root.readAttachment(String(drag.urls[0]))
+                            }
+                        }
+
+                        RowLayout {
+                            anchors.fill: parent
+                            anchors.leftMargin: 10
+                            anchors.rightMargin: 8
+                            spacing: Theme.spacingSm
+
+                            Text {
+                                text: "附件"
+                                color: Theme.accent
+                                font.family: Theme.fontFamily
+                                font.pixelSize: Theme.fontSizeCaption
+                                font.weight: Theme.fontWeightSemibold
+                            }
+                            Text {
+                                Layout.fillWidth: true
+                                Layout.minimumWidth: 0
+                                text: root.attachmentBusy ? "正在读取附件…"
+                                      : root.attachmentName !== "" ? ("已选：" + root.attachmentName)
+                                      : "拖入 PDF / Word / Excel / 文本，或点「选择附件」"
+                                color: root.attachmentName !== "" ? Theme.textMain : Theme.faint
+                                font.family: Theme.fontFamily
+                                font.pixelSize: Theme.fontSizeCaption
+                                elide: Text.ElideRight
+                            }
+                            AppButton {
+                                text: "选择附件"
+                                variant: "ghost"
+                                compact: true
+                                enabled: !root.attachmentBusy && !root.busy
+                                onClicked: {
+                                    if (!root.bridge) return
+                                    var p = root.bridge.chooseAttachment()
+                                    if (p !== "") root.readAttachment(p)
+                                }
+                            }
+                            AppButton {
+                                text: "AI 摘要"
+                                variant: "ghost"
+                                compact: true
+                                enabled: root.attachmentPath !== "" && !root.attachmentBusy && !root.busy
+                                onClicked: if (root.bridge) {
+                                    root.attachmentBusy = true
+                                    root.bridge.readAttachment(root.attachmentPath, true)
+                                }
+                            }
+                        }
                     }
 
                     RowLayout {
@@ -668,7 +804,7 @@ Item {
                                         width: parent.width - 20
                                         anchors.centerIn: parent
                                         text: bubble.isPending ? "" : bubbleRow.modelData.text
-                                        color: bubble.isUser ? "#FFFFFF"
+                                        color: bubble.isUser ? Theme.accentText
                                              : bubble.isError ? Theme.danger
                                              : Theme.textMain
                                         font.family: Theme.fontFamily

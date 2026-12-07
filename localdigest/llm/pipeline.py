@@ -11,6 +11,7 @@ import hashlib
 import json
 import re
 import sqlite3
+import threading
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -18,7 +19,83 @@ from localdigest.core.messages import Message
 from localdigest.llm import prompts
 from localdigest.llm.backends import LLMBackend
 from localdigest.processing.scheduler import ScanResult, scan_once
-from localdigest.processing.store import ProcessingStore, content_hash, message_key
+from localdigest.processing.store import (
+    ProcessingStore, content_hash, is_dedup_exempt, message_key,
+)
+
+
+# ---------------------------------------------------------------- 消息发送日（时间回退基准）
+_MIN_VALID_TS = 946684800  # 2000-01-01 00:00:00 UTC；早于此视为坏时间戳（1970 等）
+
+def msg_send_day(msg: Message) -> str:
+    """消息发送日 YYYY-MM-DD，作为「规则/模型都没给出时间」时的回退基准。
+
+    旧实现直接 ``datetime.fromtimestamp(msg.time)``：坏时间戳（QQ 40050 为 0
+    或极小值 → 1970-01-01）会被当成合法日期，导致所有相对时间算错。这里统一
+    拦一道：时间戳必须是合理秒级值，否则回退到「今天」，绝不用 1970。
+    """
+    ts = getattr(msg, "time", 0) or 0
+    if _MIN_VALID_TS < ts < 4102444800:  # 2000-01-01 ~ 2100-01-01
+        try:
+            return datetime.fromtimestamp(ts).strftime("%Y-%m-%d")
+        except (ValueError, OSError, OverflowError):
+            pass
+    return datetime.now().strftime("%Y-%m-%d")
+
+
+def msg_send_dt(msg: Message) -> datetime | None:
+    """消息发送时刻；坏时间戳返回 None（调用方按「当前时间」处理）。"""
+    ts = getattr(msg, "time", 0) or 0
+    if _MIN_VALID_TS < ts < 4102444800:
+        try:
+            return datetime.fromtimestamp(ts)
+        except (ValueError, OSError, OverflowError):
+            return None
+    return None
+
+
+# ---------------------------------------------------------------- P0-14 截断可观测
+MAX_NOTICES = 12  # 单条消息最多落库的通知数（模型偶发吐出十几条时的保护上限）
+
+_trunc_lock = threading.Lock()
+_trunc_stats = {"llm_output": 0, "todo_ops": 0}
+
+
+def report_truncation(kind: str, total: int, kept: int,
+                      titles: list[str] | None = None) -> None:
+    """一处截断发生时的可观测入口：写 runlog（明确"截断 N 条"）+ 累加计数。
+
+    ``kind`` 取 ``llm_output``（模型原始输出被截）或 ``todo_ops``（转待办时被截）。
+    计数由 collect 每轮读取并写入 pipeline_metrics，不参与任何判定。
+    """
+    dropped = max(0, total - kept)
+    if dropped <= 0:
+        return
+    try:
+        from localdigest import runlog
+        sample = "；".join((titles or [])[:3])
+        runlog.warn(
+            f"通知数截断（{kind}）：模型/消息含 {total} 条，仅保留 {kept} 条，"
+            f"丢弃 {dropped} 条" + (f"；被丢弃示例：{sample}" if sample else ""))
+        runlog.detail(
+            f"===TRUNCATION {kind} total={total} kept={kept} dropped={dropped}===\n"
+            + "\n".join(titles or []), topic="analysis")
+    except Exception:  # noqa: BLE001 —— 日志不影响判定
+        pass
+    with _trunc_lock:
+        _trunc_stats[kind] = _trunc_stats.get(kind, 0) + dropped
+
+
+def take_truncation_stats() -> dict:
+    """读取并清零本轮截断计数（collect 在写 metrics 时调用）。
+
+    单线程扫描 + 锁保护；多次读取幂等（读完清零），不重复计入下一轮。
+    """
+    with _trunc_lock:
+        snapshot = dict(_trunc_stats)
+        _trunc_stats["llm_output"] = 0
+        _trunc_stats["todo_ops"] = 0
+    return snapshot
 
 
 def extract_json(text: str) -> dict:
@@ -87,8 +164,12 @@ def extract_json_array(text: str) -> list[dict]:
     else:
         items = []
 
+    # P0-14：截断改可观测——超限条数写 runlog + metrics，不再静默丢弃。
+    if len(items) > MAX_NOTICES:
+        report_truncation("llm_output", len(items), MAX_NOTICES,
+                          [str(it.get("title") or "") for it in items[MAX_NOTICES:]])
     cleaned: list[dict] = []
-    for it in items[:12]:
+    for it in items[:MAX_NOTICES]:
         if not any(it.get(k) for k in ("title", "category", "due_at", "note")):
             continue
         cleaned.append({
@@ -197,10 +278,17 @@ def fuse_rule_time(items: list[dict], msg_text: str,
 
 
 def _fmt_time(ts: int) -> str:
-    """把消息时间戳格式化成「YYYY-MM-DD HH:MM 周X」，供 prompt 推算相对日期。"""
-    if not ts:
+    """把消息时间戳格式化成「YYYY-MM-DD HH:MM 周X」，供 prompt 推算相对日期。
+
+    坏时间戳（0 / 1970 附近 / 未来值）返回空串，不把 epoch 喂给模型——
+    否则模型会基于 1970 年算出错误的相对日期。
+    """
+    if not ts or not (_MIN_VALID_TS < ts < 4102444800):
         return ""
-    dt = datetime.fromtimestamp(ts)
+    try:
+        dt = datetime.fromtimestamp(ts)
+    except (ValueError, OSError, OverflowError):
+        return ""
     return dt.strftime("%Y-%m-%d %H:%M") + " 周" + "一二三四五六日"[dt.weekday()]
 
 
@@ -222,14 +310,57 @@ def _retry_needed(raw: str, items: list[dict]) -> bool:
     return compact not in ("[]", "[ ]", "[\n]", "")
 
 
+# ---------------------------------------------------------------- 原文链接保留
+# 报名链接（问卷星/腾讯文档/钉钉表单等）是待办里最关键的可行动信息，但小模型
+# 常把它当作「噪音」从 note 里删掉。这里做确定性兜底：从原文抽取 URL，凡是模型
+# 结果没带上的，统一补进 note。不改动 title/time/分类，不参与任何判定。
+_URL_RE = re.compile(r"https?://[^\s\u4e00-\u9fff“”\"'<>（）()，,；;。]+")
+# 结尾常见标点/碎片（URL 里的 # 是合法片段标识，必须保留）
+_URL_TRAILING = "。，、；：！？）)]】》\"'”’"
+
+
+def _extract_urls(text: str) -> list[str]:
+    out: list[str] = []
+    seen: set[str] = set()
+    for m in _URL_RE.finditer(text or ""):
+        url = m.group(0).rstrip(_URL_TRAILING)
+        if url and url not in seen:
+            seen.add(url)
+            out.append(url)
+    return out
+
+
+def restore_links_from_source(items: list[dict], source_text: str) -> list[dict]:
+    """把原文里的 URL 补进每条通知的 note（模型已带上的不重复添加）。
+
+    note 用「；」分隔要点；链接追加为「报名/详情链接：URL」，前端据此渲染成
+    可点击超链接。纯文本抽取，绝不改判定链其它字段。
+    """
+    urls = _extract_urls(source_text)
+    if not urls or not items:
+        return items
+    for it in items:
+        if not isinstance(it, dict):
+            continue
+        note = str(it.get("note") or "")
+        missing = [u for u in urls if u not in note]
+        if not missing:
+            continue
+        suffix = "；".join(f"报名/详情链接：{u}" for u in missing)
+        it["note"] = (note + "；" + suffix).lstrip("；") if note else suffix
+    return items
+
+
 def analyze_prompt(backend: LLMBackend, prompt: str,
                    retry_prompt: str | None = None,
-                   source_text: str = "", when: datetime | None = None) -> tuple[list[dict], str]:
+                   source_text: str = "", when: datetime | None = None,
+                   my_names: tuple[str, ...] | None = None) -> tuple[list[dict], str]:
     """跑一次分析，返回 (通知数组, 实际原始输出)。
 
     - 输出不是 JSON → 用短提示词重试一次；
     - 仍没有结果 → 用规则兜底（只认「有时间 + 有事项词」的消息），
       避免小模型偶发返回 [] 把明显通知漏掉。
+    - 原文里的 URL 一律补进 note（模型常把报名链接当噪音删掉）。
     """
     from localdigest.llm.fallback import rule_based_notice
 
@@ -239,14 +370,131 @@ def analyze_prompt(backend: LLMBackend, prompt: str,
         raw2 = backend.complete(retry_prompt)
         items2 = extract_json_array(raw2)
         if items2:
-            return items2, raw2
+            return restore_links_from_source(items2, source_text), raw2
         if (raw2 or "").strip() not in ("[]", "[ ]", ""):
             raw = raw2   # 保留真正失败的输出，便于界面排查
     if not items and source_text:
-        fb = rule_based_notice(source_text, when)
+        fb = rule_based_notice(source_text, when, my_names=my_names)
         if fb:
-            return fb, raw + "\n[规则兜底]"
-    return items, raw
+            return restore_links_from_source(fb, source_text), raw + "\n[规则兜底]"
+    return restore_links_from_source(items, source_text), raw
+
+
+# 碎片补充句：这些是同群通知被拆条后的「尾巴」，单独看没有实义事项，
+# 模型常把「截止时间27日」当成标题凭空建待办。
+_FRAGMENT_RE = re.compile(
+    r"^(截止时间?|截止日期?|时间|地点|途径|方式|报名方式|链接)[：:是为]?\s*\S{0,12}$"
+    r"|^@全体成员\s*$"
+    r"|^\d{1,2}\s*[日号]前?$")
+
+
+def _is_fragment(text: str) -> bool:
+    t = (text or "").strip()
+    if not t or len(t) > 20:
+        return False
+    if _FRAGMENT_RE.match(t):
+        return True
+    # 「截止时间27日」「途径：钉钉」这类：去掉时间/前缀后没有实义事项词
+    from localdigest.llm.rules import EVENT_WORDS
+    core = re.sub(r"(截止|时间|地点|途径|方式|报名)[：:是为]?\s*", "", t)
+    core = re.sub(r"\d{1,2}\s*[月日号/-]?\s*\d{0,2}\s*[日号]?", "", core)
+    core = re.sub(r"[，。；！!\s]", "", core)
+    return len(core) <= 4 and not any(w in core for w in EVENT_WORDS)
+
+
+def _repair_fragment_title(items: list[dict], msg: Message,
+                           context_messages: list | None) -> list[dict]:
+    """碎片消息（截止时间27日/途径：钉钉）产出的待办：从同会话上文补标题。
+
+    通知正文往往在图里，OCR 拿不到时只剩「截止时间27日」这条尾巴。此时模型
+    会把它当独立事项建一条标题为「截止时间27日」的错误待办。这里尝试从上文
+    里找含实义事项的消息，用它的标题/首句重写本条标题，并降级为 low +
+    提示核对，绝不静默产出断章取义的标题。
+    """
+    if not items or not _is_fragment(msg.text or ""):
+        return items
+    from localdigest.llm.rules import EVENT_WORDS
+    candidate = ""
+    fallback_candidate = ""
+    for m in reversed(list(context_messages or [])):
+        t = (m.text or "").strip()
+        if not t or t.startswith("["):  # 跳过 [图片]/[语音] 占位
+            continue
+        if _is_fragment(t) or len(t) < 8:
+            continue
+        if any(w in t for w in EVENT_WORDS):
+            candidate = t
+            break
+        # 没有事项词但确是实义句（如「按照学院要求联系本科生指导教师」）→ 记下兜底
+        if not fallback_candidate:
+            fallback_candidate = t
+    candidate = candidate or fallback_candidate
+    for it in items:
+        old = (it.get("title") or "").strip()
+        if candidate:
+            # 用上文实义句浓缩成 ≤20 字标题（去掉开头 @全体成员/@某人 前缀）
+            first_clause = re.split(r"[，。；;\n]", candidate)[0].strip()
+            first_clause = re.sub(r"^(@[^\s　]+[\s　]*)+", "", first_clause).strip()
+            new_title = first_clause[:20] or old
+            from localdigest import runlog as _rl
+            _rl.log(f"[碎片标题修正 msg#{msg.msg_id}] 「{old}」→「{new_title}」（取自同会话上文）")
+            it["title"] = new_title
+        it["importance"] = "low"
+        it["time_confidence"] = min(float(it.get("time_confidence") or 0.5), 0.4)
+        it["time_reason"] = (it.get("time_reason") or "") + "；原文为续接碎片，请对照群消息核对"
+        it["note"] = ((it.get("note") or "") + "；" if it.get("note") else "") + "来源为续接碎片，标题据上文推断，请人工核对"
+    return items
+
+
+_WEAK_TITLE_PREFIX_RE = re.compile(
+    r"^(?:报名|招募|通知|关于|提醒|参加|填写|提交)[：:]\s*")
+_WEAK_TITLE_LEAD_RE = re.compile(r"^(?:现|正在|请|现将)+")
+
+
+def _is_weak_title(title: str) -> bool:
+    """是否是「报名：现招募」这类丢掉活动主体的标题。
+
+    只拦泛化标题，不按字数一刀切：「钉钉报名」「提交实验报告」虽然短，
+    但已经带具体主体，不能改写。
+    """
+    raw = str(title or "").strip()
+    if not raw:
+        return True
+    prefixed = bool(_WEAK_TITLE_PREFIX_RE.match(raw))
+    t = _WEAK_TITLE_PREFIX_RE.sub("", raw)
+    t = _WEAK_TITLE_LEAD_RE.sub("", t)
+    t = re.sub(r"[\s，,。；;：:]", "", t)
+    if t in {"报名", "招募", "现招募", "通知", "关于", "请", "报名通知", "招募通知"}:
+        return True
+    # 带「报名：/招募：」这类前缀时，剩余主体太短同样是泛化标题。
+    return prefixed and len(t) <= 3
+
+
+def _repair_generic_title(items: list[dict], msg: Message,
+                          history_titles: list[str] | None = None) -> list[dict]:
+    """标题质量闸门：模型给出泛化标题时，改用原文里的具体事项名。
+
+    只改展示用的 title，不动 due_at / 判定 / 去重哈希之外的任何语义；
+    原文是招募/报名类时由 fallback.extract_event_title 保留活动主体。
+    """
+    from localdigest.llm.fallback import extract_event_title
+    from localdigest import runlog as _rl
+
+    preferred = next((str(t).strip() for t in (history_titles or [])
+                      if not _is_weak_title(t)), "")
+    fallback_title = ""
+    for it in items:
+        old = str(it.get("title") or "").strip()
+        if not _is_weak_title(old):
+            continue
+        if not fallback_title:
+            fallback_title = extract_event_title(msg.text)
+        new = (preferred or fallback_title)[:20]
+        if not new or new == old:
+            continue
+        it["title"] = new
+        _rl.log(f"[标题修正 msg#{msg.msg_id}] 「{old}」→「{new}」（标题过泛，改用原文事项名）")
+    return items
 
 
 class AnalysisError(Exception):
@@ -256,16 +504,32 @@ class AnalysisError(Exception):
 def _analyze_once(backend: LLMBackend, msg: Message, group_name: str,
                   prompt_tpl: str,
                   history_titles: list[str] | None = None,
-                  my_identity: dict | None = None) -> list[dict]:
+                  my_identity: dict | None = None,
+                  context_messages: list | None = None) -> list[dict]:
     from localdigest import runlog
-    from localdigest.llm.fallback import is_ack_only
+    from localdigest.llm.fallback import is_ack_only, should_drop_short_result
 
-    # 「1」「收到」「OK」这类接龙：直接判非通知，不调模型
+    # 「1」「收到」「OK」这类接龙：直接判非通知，不调模型。
+    # P2：规则层已前置到 collect.handler，开启时 ack 消息在那里就被拦、到不了这里；
+    # 本门保留作为「规则层关闭时回到 P0 行为」的对照基线，且 is_ack_only 现在
+    # re-export 自 llm.rules，与规则层共用同一实现，不会定义漂移。
     if is_ack_only(msg.text):
         runlog.log(f"AI 跳过 [{group_name}]：接龙/应答消息（{msg.text[:20]}）")
+        # P1 指标：统计规则前置拦截数（旁路，Fake 后端无此方法时跳过）
+        _rule_drop = getattr(backend, "record_rule_drop", None)
+        if callable(_rule_drop):
+            _rule_drop()
         return []
 
-    ctx = prompts.build_context([_msg_ctx(msg)])
+    ctx = ""
+    if context_messages:
+        # 跨机日志：「截止时间27日」是同群上文的续接消息，单看必然断章取义。
+        # 只把相邻消息作为**只读语境**附上，判定对象仍是本条 msg —— 规则兜底、
+        # 训练样本、写库都只看本条，上文消息不会被误转成待办。
+        ctx += ("【同会话上文（仅供理解语境，不要当作本条通知）】\n"
+                + prompts.build_context([_msg_ctx(m) for m in context_messages])
+                + "\n\n【本条待判定消息】\n")
+    ctx += prompts.build_context([_msg_ctx(msg)])
     if history_titles:
         # 改期消息单独看不知改的是谁 → 附上同群近期通知标题，让模型沿用正确标题
         hist = "\n".join(f"- {t}" for t in history_titles[:5])
@@ -286,13 +550,20 @@ def _analyze_once(backend: LLMBackend, msg: Message, group_name: str,
     # 避免每条消息刷屏；调试时可对照 logs/analysis.log 逐步核对喂给模型的内容。
     runlog.log(f"AI 送入模型 [msg#{msg.msg_id} {group_name}]：上下文 {len(ctx)} 字，prompt {len(prompt)} 字（完整内容见 logs/analysis.log）")
     runlog.detail(f"===PROMPT msg#{msg.msg_id}===\n{prompt}", topic="analysis")
+    # P0-15：把我的身份别名传给规则兜底，支持「@我 + 事项词」也算通知
+    _my_names: tuple[str, ...] = ()
+    if my_identity:
+        _my_names = tuple(
+            str(x).strip() for x in
+            ([my_identity.get("display")] + list(my_identity.get("aliases") or []))
+            if x and str(x).strip())
     items, raw = analyze_prompt(
         backend, prompt, retry, source_text=msg.text,
-        when=datetime.fromtimestamp(msg.time) if msg.time else None)
+        when=msg_send_dt(msg), my_names=_my_names)
     if identity_text:
         for it in items:
             it["identity_snapshot"] = identity_text
-    when_dt = datetime.fromtimestamp(msg.time) if msg.time else None
+    when_dt = msg_send_dt(msg)
     # 多事项保险：模型把清单式消息压成 ≤1 条时，用规则拆成多条（各自截止日期）。
     # 只在原文确有多个「事项+日期」时生效；单条消息完全不受影响。
     if len(items) <= 1:
@@ -307,10 +578,16 @@ def _analyze_once(backend: LLMBackend, msg: Message, group_name: str,
     # 规则时间融合：用确定性解析器覆盖/校验模型算出的 due_at
     if items:
         items = fuse_rule_time(items, msg.text, when_dt)
-    # 过短消息（≤4 字）模型容易凭空补出「考试报名」之类内容 → 一律不认
-    if items and len(msg.text.strip()) <= 4 and not any(
-            w in msg.text for w in ("作业", "考试", "会议", "报名", "缴费")):
-        runlog.log(f"AI 丢弃 [msg#{msg.msg_id} {group_name}]：消息过短且无事项词（{msg.text[:20]}）")
+        # 碎片续接消息：标题从同会话上文补，标低置信待核对（合并判定关闭时的兜底）。
+        # batch 开启时由 cluster 合并语义处理，这里不重复干预。
+        items = _repair_fragment_title(items, msg, context_messages)
+        # 标题质量闸门：模型爱把招募类压成「报名：现招募」，这里用确定性规则补回活动主体。
+        items = _repair_generic_title(items, msg, history_titles)
+    # P0-8：过短消息（≤4 字）模型容易凭空补出内容 → 但白名单过大漏杀真通知。
+    # 改用 fallback.should_drop_short_result（复用 EVENT_WORDS + 时间词），
+    # 「周六开会」「周四培训」等短通知可进审批，纯闲聊「去哪玩」仍丢弃。
+    if items and should_drop_short_result(msg.text):
+        runlog.log(f"AI 丢弃 [msg#{msg.msg_id} {group_name}]：消息过短且无事项/时间词（{msg.text[:20]}）")
         items = []
     sender = msg.sender_nick or msg.sender_uid or "?"
     titles = "；".join((it.get("title") or "（无标题）") for it in items) or "无通知"
@@ -323,7 +600,17 @@ def _analyze_once(backend: LLMBackend, msg: Message, group_name: str,
     return items
 
 
-TITLE_SIMILARITY = 0.6
+def title_similarity_threshold() -> float:
+    """P0-12：标题相似度唯一权威阈值，统一读 settings.batch.title_similarity。
+
+    此前三处硬编码/动态读取不一致（0.6 / 0.75 / 0.60），改配置只影响一处。
+    配置读不到时退回保守默认 0.60，限幅仍由 settings.get_batch_config 负责。
+    """
+    try:
+        from localdigest import settings as _settings
+        return float(_settings.get_batch_config().get("title_similarity", 0.60))
+    except Exception:  # noqa: BLE001 —— 配置异常退回保守默认
+        return 0.60
 
 
 def _same_event(a: dict, b: dict) -> bool:
@@ -331,6 +618,7 @@ def _same_event(a: dict, b: dict) -> bool:
 
     小模型每轮给出的标题措辞会变（「毕业答辩」/「毕业论文答辩」/
     「参加毕业论文答辩」），单纯按标题相等去重挡不住。
+    阈值统一走 :func:`title_similarity_threshold`（P0-12）。
     """
     if (a.get("due_at") or "") != (b.get("due_at") or ""):
         return False
@@ -342,7 +630,7 @@ def _same_event(a: dict, b: dict) -> bool:
     # 互相包含（「毕业论文答辩」⊂「参加毕业论文答辩」）视为同一件事
     if ta in tb or tb in ta:
         return True
-    return difflib.SequenceMatcher(None, ta, tb).ratio() >= TITLE_SIMILARITY
+    return difflib.SequenceMatcher(None, ta, tb).ratio() >= title_similarity_threshold()
 
 
 def _merge_variants(primary: list[dict], other: list[dict]) -> list[dict]:
@@ -365,21 +653,34 @@ def _merge_variants(primary: list[dict], other: list[dict]) -> list[dict]:
 def analyze_message(backend: LLMBackend, msg: Message, group_name: str,
                     prompt_tpl: str | None = None,
                     history_titles: list[str] | None = None,
-                    my_identity: dict | None = None) -> list[dict]:
+                    my_identity: dict | None = None,
+                    context_messages: list | None = None) -> list[dict]:
     """单条消息 → 通知数组（可能为空、可能多条）。
 
     只调用一次模型。重复消息/重复分析由两层挡住：
-    - scan 层：同账号同正文已处理过 → 不再进 LLM（content_key）；
+    - scan 层：同账号同正文已处理过 → 不要进 LLM（content_key）；
     - 写库层：同一源消息 + 同标题 + 同截止 → 不重复建待办。
     history_titles：改期消息的同群近期通知标题，供模型沿用正确标题。
+    context_messages：同会话相邻上文（只读语境），见 get_context_config。
     """
     tpl = prompt_tpl or prompts.effective_prompt()
-    return _analyze_once(backend, msg, group_name, tpl, history_titles, my_identity)
+    return _analyze_once(backend, msg, group_name, tpl, history_titles,
+                         my_identity, context_messages)
 
 
-def analyze_batch(backend: LLMBackend, messages: list[Message], group_name: str) -> list[dict]:
-    """同一会话的多条消息一次喂，返回拆分后的通知数组。"""
-    prompt = prompts.NOTICE_PROMPT.format(
+def analyze_batch(backend: LLMBackend, messages: list[Message], group_name: str,
+                  prompt_tpl: str | None = None) -> list[dict]:
+    """同一会话的多条消息一次喂，返回拆分后的通知数组。
+
+    ``prompt_tpl`` 缺省时走 :func:`prompts.effective_prompt`，与单条路径
+    :func:`analyze_message` 一致——这样设置页保存的自定义 prompt 对批量
+    判定同样生效。此前硬编码 ``NOTICE_PROMPT`` 会让自定义 prompt 失效。
+    """
+    # 用安全渲染而非 str.format：用户自定义 prompt 常含 JSON 花括号，
+    # format 会把它当字段名抛 KeyError（见 prompts.render_prompt 的说明）。
+    tpl = prompt_tpl or prompts.effective_prompt()
+    prompt = prompts.render_prompt(
+        tpl,
         group_name=group_name,
         context=prompts.build_context([_msg_ctx(m) for m in messages]),
     )
@@ -455,16 +756,18 @@ def _find_event_todo(conn: sqlite3.Connection, event_key: str, acct: str,
             return tid, due
         # 短标题（归一化后 <3 字）不参与模糊匹配，只用上面的精确相等：
         # 「会议」vs「会议安排」相似度 0.67 会被 0.6 阈值误并，必须挡住。
+        # P0-12：跳过时写日志，便于排查「改期为什么没归并到旧待办」。
         if len(nt) < 3 or len(normalized_title) < 3:
+            try:
+                from localdigest import runlog
+                runlog.log(f"标题过短跳过模糊匹配：候选「{title}」归一化为「{nt}」，"
+                           f"新事项归一化为「{normalized_title}」（<3 字只用精确相等）")
+            except Exception:  # noqa: BLE001 —— 日志不影响判定
+                pass
             continue
         ratio = difflib.SequenceMatcher(None, nt, normalized_title).ratio()
-        # 阈值可配置（settings.batch.title_similarity，默认 0.60）
-        threshold = 0.75
-        try:
-            from localdigest import settings as _settings
-            threshold = float(_settings.get_batch_config().get("title_similarity", 0.60))
-        except Exception:  # noqa: BLE001 —— 配置读不到时用保守默认
-            pass
+        # P0-12：三处阈值统一读 settings.batch.title_similarity
+        threshold = title_similarity_threshold()
         if ratio >= threshold and ratio > best_ratio:
             best, best_ratio = (tid, due), ratio
     return best
@@ -528,7 +831,8 @@ def _append_change_note(old_note: str, old_due: str | None,
         try:
             from datetime import datetime
             stamp = (datetime.fromtimestamp(msg_time).strftime("%m-%d %H:%M")
-                     if msg_time else datetime.now().strftime("%m-%d %H:%M"))
+                     if msg_time and _MIN_VALID_TS < msg_time < 4102444800
+                     else datetime.now().strftime("%m-%d %H:%M"))
         except Exception:  # noqa: BLE001
             stamp = ""
         evidence = f"[{stamp} 改期原文] {text}" if stamp else f"[改期原文] {text}"
@@ -669,7 +973,16 @@ def notice_to_todo_ops(msg: Message, notices: list[dict], group_name: str) -> li
     base = message_key(msg)
     ops: list[dict] = []
     seen: set[str] = set()
-    for raw_a in (notices or [])[:12]:
+    # 定时通知白名单必须一路传到写库/审批层：只跳过扫描判重还不够，
+    # 否则「晚自习请假」这种每天同文消息仍会被当成改期覆盖旧待办。
+    # is_dedup_exempt 内部吞掉配置异常，不会让判定链崩。
+    repeat_exempt = is_dedup_exempt(msg)
+    _notices = list(notices or [])
+    # P0-14：超限截断可观测（在去重前按原始条数上报，与 LLM 输出侧对照）
+    if len(_notices) > MAX_NOTICES:
+        report_truncation("todo_ops", len(_notices), MAX_NOTICES,
+                          [str(a.get("title") or "") for a in _notices[MAX_NOTICES:]])
+    for raw_a in _notices[:MAX_NOTICES]:
         # 报名两阶段：报名类的 due_at 改为发布日（今天去报名），
         # 活动举办日存 event_day，供名单命中后派生活动待办。不进去重键。
         try:
@@ -678,7 +991,12 @@ def notice_to_todo_ops(msg: Message, notices: list[dict], group_name: str) -> li
         except Exception:  # noqa: BLE001 —— 报名识别失败不影响原判定
             a = raw_a
         title = (a.get("title") or "").strip() or msg.text[:20] or "未命名通知"
+        # 规则/模型都没给出时间 → 按消息发送当天（旧行为），不再留空。
         due_at = a.get("due_at") or None
+        if not due_at:
+            due_at = msg_send_day(msg)
+            from localdigest import runlog as _rl
+            _rl.log(f"[时间回退 msg#{msg.msg_id}] 原文无时间，截止日按消息发送日 {due_at}")
         note = a.get("note") or ""
         category = a.get("category") or "other"
         importance = a.get("importance") or "mid"
@@ -698,6 +1016,7 @@ def notice_to_todo_ops(msg: Message, notices: list[dict], group_name: str) -> li
             "time_confidence": a.get("time_confidence"),
             "time_reason": a.get("time_reason"),
             "is_correction": bool(a.get("is_correction")),
+            "is_repeat_exempt": repeat_exempt,
             "source_group": group_name,
             "source_message_key": base,
             "source_sender": msg.sender_nick or msg.sender_uid or "",
@@ -705,8 +1024,7 @@ def notice_to_todo_ops(msg: Message, notices: list[dict], group_name: str) -> li
             "source_time": msg.time,
             # 动作日 = 消息发布日：报名类事项据此在「今日日程」提醒，
             # due_at 仍是活动日，二者不冲突。
-            "action_date": (datetime.fromtimestamp(msg.time).strftime("%Y-%m-%d")
-                            if msg.time else datetime.now().strftime("%Y-%m-%d")),
+            "action_date": msg_send_day(msg),
             "identity_relevance": a.get("identity_relevance"),
             "related_points": a.get("related_points") or [],
             "unrelated_points": a.get("unrelated_points") or [],
@@ -732,8 +1050,7 @@ def notice_to_todo_op(msg: Message, analysis: dict, group_name: str) -> dict | N
         return None
     op = ops[0]
     if not op["due_at"]:
-        op["due_at"] = (datetime.fromtimestamp(msg.time).strftime("%Y-%m-%d")
-                        if msg.time else datetime.now().strftime("%Y-%m-%d"))
+        op["due_at"] = msg_send_day(msg)
     op["operation_id"] = message_key(msg)
     op["request_hash"] = content_hash(msg)
     return op
@@ -742,6 +1059,74 @@ def notice_to_todo_op(msg: Message, analysis: dict, group_name: str) -> dict | N
 def _account() -> str:
     from localdigest.account_context import get_account
     return get_account()
+
+
+def _is_blocked(conn: sqlite3.Connection, rh: str | None,
+                source_message_key: str | None) -> bool:
+    """P0-7：屏蔽双读——精确 request_hash 或稳定的 source_message_key。
+
+    老库记录没有 source_message_key 列值时退回精确 hash，保证兼容。
+    """
+    if not rh and not source_message_key:
+        return False
+    clauses = []
+    params: list[str] = []
+    if rh:
+        clauses.append("request_hash=?")
+        params.append(rh)
+    if source_message_key:
+        clauses.append("source_message_key=?")
+        params.append(source_message_key)
+    try:
+        return conn.execute(
+            f"SELECT 1 FROM blocked_hashes WHERE {' OR '.join(clauses)} LIMIT 1",
+            params).fetchone() is not None
+    except sqlite3.OperationalError:
+        # 极简老库缺列：退回只有 request_hash 的查询
+        if not rh:
+            return False
+        return conn.execute(
+            "SELECT 1 FROM blocked_hashes WHERE request_hash=? LIMIT 1",
+            (rh,)).fetchone() is not None
+
+
+def is_blocked_op(conn: sqlite3.Connection, op: dict) -> bool:
+    """P0-7 公开入口：按待办 op 的 request_hash + 消息身份双读屏蔽表。"""
+    return _is_blocked(conn, op.get("request_hash"),
+                       op.get("source_message_key"))
+
+
+def feedback_for_op(conn: sqlite3.Connection, op: dict) -> sqlite3.Row | None:
+    """P0-7：反馈双读——优先精确 request_hash，其次同消息的反馈。
+
+    精确 hash 命中优先（ORDER BY 保证）避免一条消息拆多条时子项串味。
+    老库缺 source_message_key 列时自动退回仅 hash 匹配。
+    """
+    rh = op.get("request_hash")
+    base = op.get("source_message_key")
+    if not rh and not base:
+        return None
+    try:
+        if rh and base:
+            return conn.execute(
+                "SELECT title, note, category, importance, due_at FROM feedback "
+                "WHERE request_hash=? OR source_message_key=? "
+                "ORDER BY (request_hash=?) DESC LIMIT 1",
+                (rh, base, rh)).fetchone()
+        if rh:
+            return conn.execute(
+                "SELECT title, note, category, importance, due_at FROM feedback "
+                "WHERE request_hash=? LIMIT 1", (rh,)).fetchone()
+        return conn.execute(
+            "SELECT title, note, category, importance, due_at FROM feedback "
+            "WHERE source_message_key=? LIMIT 1", (base,)).fetchone()
+    except sqlite3.OperationalError:
+        # 极简老库缺列
+        if not rh:
+            return None
+        return conn.execute(
+            "SELECT title, note, category, importance, due_at FROM feedback "
+            "WHERE request_hash=? LIMIT 1", (rh,)).fetchone()
 
 
 _APPROVAL_RESULTS = ("pending_approval", "approved", "rejected", "blocked")
@@ -765,6 +1150,181 @@ def has_approval_record(conn: sqlite3.Connection, msg: Message) -> bool:
         (base, base + "#%"),
     ).fetchone()
     return row is not None
+
+
+# --- P0-6：拒绝/屏蔽后对方改正文 → 仅提示待人工恢复 -------------------------
+_NEEDS_REVIEW_SUFFIX = "#needs_review"
+
+
+def approval_gate(conn: sqlite3.Connection, msg: Message) -> str:
+    """判定 Short-circuit 策略，返回 ``pass`` / ``skip`` / ``needs_review``。
+
+    - ``pass``：无审批记录，正常判定；
+    - ``skip``：approved / pending_approval，或 rejected/blocked 且正文未变；
+    - ``needs_review``：rejected/blocked 但正文已变 —— 用户已表明不要这条，
+      不擅自恢复审批，只写一条提示由人工决定（见 :func:`mark_needs_review`）。
+
+    正文比对用 analysis_log.content（原文），因为子通知的 request_hash 是
+    措辞哈希、改个标点就变，不适合判断「正文是否真的变了」。
+    """
+    base = message_key(msg)
+    rows = conn.execute(
+        "SELECT result, content FROM analysis_log "
+        "WHERE (message_key=? OR message_key LIKE ?) "
+        "AND result IN ('pending_approval','approved','rejected','blocked')",
+        (base, base + "#%"),
+    ).fetchall()
+    if not rows:
+        return "pass"
+    current = (msg.text or "").strip()
+    for row in rows:
+        result = row["result"]
+        if result in ("pending_approval", "approved"):
+            return "skip"  # 已在工作流中，永远短路
+        # rejected / blocked：正文变了才提示恢复，否则尊重用户意图保持短路
+        if result in ("rejected", "blocked"):
+            old = (row["content"] or "").strip()
+            if old and old != current:
+                return "needs_review"
+    return "skip"
+
+
+def mark_needs_review(conn: sqlite3.Connection, msg: Message) -> None:
+    """写一条 ``needs_review`` 提示（独立 key，绝不覆盖原审批行）。
+
+    幂等：同一 key 已存在则不重复写。该记录 result 不在审批态集合里，
+    因此 has_approval_record / approval_gate 都不会把它当成审批。
+    """
+    base = message_key(msg)
+    key = base + _NEEDS_REVIEW_SUFFIX
+    if conn.execute(
+            "SELECT 1 FROM analysis_log WHERE message_key=?", (key,)).fetchone():
+        return
+    # 优先用完整列（含 migration 列），缺列时退回最小列集
+    try:
+        conn.execute(
+            "INSERT INTO analysis_log"
+            "(message_key, account, table_name, peer, group_name, sender, content, "
+            " request_hash, is_notice, title, note, result, analyzed_at) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (key, _account(), msg.table, msg.peer, "",
+             msg.sender_nick or msg.sender_uid or "", msg.text,
+             content_hash(msg), 1, "变更待人工恢复",
+             "用户曾拒绝/屏蔽此通知，对方随后修改了正文。未自动恢复审批，请人工确认。",
+             "needs_review", datetime.now(timezone.utc).isoformat()))
+    except sqlite3.OperationalError:
+        conn.execute(
+            "INSERT INTO analysis_log"
+            "(message_key, account, table_name, peer, group_name, sender, content, "
+            " request_hash, is_notice, title, result, analyzed_at) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+            (key, _account(), msg.table, msg.peer, "",
+             msg.sender_nick or msg.sender_uid or "", msg.text,
+             content_hash(msg), 1, "变更待人工恢复",
+             "needs_review", datetime.now(timezone.utc).isoformat()))
+    conn.commit()
+
+
+def find_related_existing(conn: sqlite3.Connection, acct: str, group: str,
+                          title: str) -> dict | None:
+    """找同事件已存在的项（已审批待办 / 未审批判定），供修改分流用。
+
+    返回 ``{"kind": "todo"|"pending", "key": str, "similarity": float}``，
+    找不到返回 None。已审批优先（notice_events 索引 + 同群待办标题相似），
+    其次待审批队列（同群 pending_approval）。相似度用全局阈值二次校验；
+    归一后不足 3 字直接放弃，避免「通知」「参会」这类泛词误并不同事项。
+    """
+    norm = _normalized_event_title(title)
+    if len(norm) < 3:
+        return None
+    threshold = title_similarity_threshold()
+
+    # 1) 已审批：先走 notice_events 索引，再退回同群 agent 待办标题相似
+    try:
+        ekey = _event_key(acct, group, title)
+        row = conn.execute(
+            "SELECT current_todo_id FROM notice_events WHERE event_key=? AND account=?",
+            (ekey, acct)).fetchone()
+        if row and row[0]:
+            todo = conn.execute(
+                "SELECT id FROM todos WHERE id=? AND removed=0", (row[0],)).fetchone()
+            if todo:
+                return {"kind": "todo", "key": todo["id"], "similarity": 1.0}
+    except sqlite3.OperationalError:
+        pass
+    try:
+        rows = conn.execute(
+            "SELECT id, title FROM todos WHERE removed=0 AND account=? "
+            "AND source_group=? ORDER BY rowid DESC LIMIT 60",
+            (acct, group)).fetchall()
+    except sqlite3.OperationalError:
+        rows = []
+    for r in rows:
+        t = _normalized_event_title(r["title"] or "")
+        if len(t) < 3:
+            continue
+        ratio = difflib.SequenceMatcher(None, norm, t).ratio()
+        if ratio >= threshold:
+            return {"kind": "todo", "key": r["id"], "similarity": ratio}
+
+    # 2) 未审批：同群 pending_approval 行标题相似
+    try:
+        rows = conn.execute(
+            "SELECT message_key, title FROM analysis_log "
+            "WHERE result='pending_approval' AND group_name=? AND account=? "
+            "ORDER BY analyzed_at DESC LIMIT 60",
+            (group, acct)).fetchall()
+    except sqlite3.OperationalError:
+        return None
+    for r in rows:
+        t = _normalized_event_title(r["title"] or "")
+        if len(t) < 3:
+            continue
+        ratio = difflib.SequenceMatcher(None, norm, t).ratio()
+        if ratio >= threshold:
+            return {"kind": "pending", "key": r["message_key"], "similarity": ratio}
+    return None
+
+
+def _merge_pending_analysis(conn: sqlite3.Connection, message_key: str,
+                            op: dict, msg: Message) -> bool:
+    """把新通知并进已有审批消息，不新增一条审批项。
+
+    原审批行的身份（message_key）保持不变，只更新标题/要点/截止时间；
+    新消息原文以「—— 修改 <时间> ——」分隔追加到 content，审批时能看到
+    完整证据链。返回 False 表示原行已消失，调用方应退回普通新建路径。
+    """
+    row = conn.execute(
+        "SELECT content, note, message_key FROM analysis_log WHERE message_key=?",
+        (message_key,)).fetchone()
+    if row is None:
+        return False
+    # 来源护栏：只合并「同一条源消息」的措辞变体。跨天同标题消息必须
+    # 留下独立审批项，不能悄悄改掉旧审批行的截止时间。
+    old_base = (row["message_key"] or "").split("#", 1)[0]
+    new_base = str(op.get("source_message_key") or "")
+    # 只对生产环境的 sha256 消息身份做来源隔离；老库/测试里的自定义 key
+    # 不是 hash，保持原有归并行为，避免误伤历史数据。
+    if (re.fullmatch(r"[0-9a-f]{64}", old_base)
+            and re.fullmatch(r"[0-9a-f]{64}", new_base)
+            and old_base != new_base):
+        return False
+    stamp = datetime.now().strftime("%Y-%m-%d %H:%M")
+    fresh = (msg.text or "").strip()
+    old = (row["content"] or "").strip()
+    if fresh and fresh not in old:
+        merged = f"{old}\n—— 修改 {stamp} ——\n{fresh}" if old else fresh
+    else:
+        merged = old
+    note = str(op.get("note") or "").strip() or str(row["note"] or "")
+    conn.execute(
+        "UPDATE analysis_log SET title=?, note=?, due_at=?, content=?, "
+        "request_hash=?, analyzed_at=? WHERE message_key=?",
+        (op.get("title") or "", note, op.get("due_at") or None, merged,
+         op.get("request_hash") or "", datetime.now(timezone.utc).isoformat(),
+         message_key))
+    conn.commit()
+    return True
 
 
 def _record_analysis(conn: sqlite3.Connection, msg: Message, group_name: str,
@@ -810,6 +1370,21 @@ def _record_analysis(conn: sqlite3.Connection, msg: Message, group_name: str,
         else (analysis.get("name_list_matches") or "[]"),
         analysis.get("name_list_summary") or "",
     )
+    # 重新判定保护：同一消息再次进入判定链（富化失败重试成功、媒体开关变化、
+    # 派生重算等）时，ON CONFLICT 会整行覆盖。若旧行还在审批队列（pending_approval）
+    # 而新判定想把它降级成非通知/低相关，用户「未看待办」会凭空消失且无法找回；
+    # 已批准/已屏蔽等终态行同理不能被重判改写。判定升级（ignored → pending）仍允许。
+    try:
+        _old = conn.execute(
+            "SELECT result FROM analysis_log WHERE message_key=?", (key,)).fetchone()
+    except sqlite3.OperationalError:
+        _old = None
+    if _old is not None:
+        _prev = str(_old[0] or "")
+        if _prev in ("approved", "blocked", "rejected", "needs_review"):
+            return  # 终态行不动（对应待办已存在，重判无新信息）
+        if _prev == "pending_approval" and result != "pending_approval":
+            return  # 待审批项不降级：保留原审批，等用户批准/拒绝
     try:
         # 最新库：改期两列 + 身份关联六列 + 名单核对三列 + 报名两阶段两列
         conn.execute(
@@ -898,31 +1473,34 @@ def _record_analysis(conn: sqlite3.Connection, msg: Message, group_name: str,
     conn.commit()
 
 
-def upsert_notice_todo(conn: sqlite3.Connection, op: dict) -> str:
+def upsert_notice_todo(conn: sqlite3.Connection, op: dict,
+                       require_approval: bool = False) -> str:
     """幂等写入一条待办。
 
-    返回 'created' / 'skipped' / 'skipped_dedup' / 'blocked' / 'updated'：
-      - updated：改期消息命中已有事件 → 覆盖旧待办时间，不新建（核心修复）；
+    返回 'created' / 'skipped' / 'skipped_dedup' / 'blocked' / 'updated' /
+    'needs_time_approval'：
+      - updated：直接调用（如校验工具）时改期覆盖旧待办时间；
+      - needs_time_approval：生产链路 require_approval=True 时，改期先落审批，
+        批准后由 approval._approve_correction 更新旧待办；
       - operation_id：同一条消息重复分析不重复建 → skipped；
       - blocked_hashes：用户删过的内容 → blocked；
       - request_hash / 同群同事件同截止：重复转发 → skipped_dedup。
 
-    改期判断优先于去重：只要 op 标记为改期且能找到同一事件的旧待办，
-    就覆盖旧值；否则即使 due_at 不同也不会被误当成新事件（因为 event_key
-    与 due_at 无关）。
+    定时白名单消息（is_repeat_exempt）永远不走改期归并，避免跨天同文通知
+    被覆盖成同一条待办。
     """
     oid = op["operation_id"]
     acct = _account()
     if conn.execute("SELECT 1 FROM todos WHERE operation_id=?", (oid,)).fetchone():
         return "skipped"
 
-    rh = op.get("request_hash")
-    if rh and conn.execute(
-            "SELECT 1 FROM blocked_hashes WHERE request_hash=?", (rh,)).fetchone():
+    # P0-7：双读——措辞漂移后 request_hash 会变，靠消息身份也能命中屏蔽
+    if is_blocked_op(conn, op):
         return "blocked"
 
     # ---- 改期归并：找到同一事件的旧待办 → 覆盖时间，不新建 ------------------
-    if op.get("is_correction"):
+    # 定时白名单消息例外：每天同文通知即使被误标 is_correction 也要各建一份。
+    if op.get("is_correction") and not op.get("is_repeat_exempt"):
         norm = _normalized_event_title(op.get("title", ""))
         ekey = _event_key(acct, op.get("source_group", ""), op.get("title", ""))
         found = _find_event_todo(conn, ekey, acct, op.get("source_group", ""), norm)
@@ -931,6 +1509,11 @@ def upsert_notice_todo(conn: sqlite3.Connection, op: dict) -> str:
             new_due = op.get("due_at") or None
             old_due_s, new_due_s = (old_due or "")[:10], (new_due or "")[:10]
             if old_due_s != new_due_s:
+                # 用户约定：修改时间必须审批。生产链路先落审批行，不直接改旧待办；
+                # 直接调用（工具/测试）保留旧行为，传参即可显式选择。
+                if require_approval:
+                    op["correction_target_id"] = todo_id
+                    return "needs_time_approval"
                 # 时间真的变了 → 覆盖 + 记历史
                 # 以「待办已有 note」为累积基底（含前几次改期的原文证据链），
                 # 再追加本次的 change + 改期原文；LLM 新 note 附在最后作为最新描述。
@@ -983,31 +1566,46 @@ def upsert_notice_todo(conn: sqlite3.Connection, op: dict) -> str:
                         (ekey, todo_id, acct, op.get("source_group", ""), norm))
                 except sqlite3.Error:
                     pass  # 老库无事件表：覆盖主记录仍生效，仅历史/索引缺失
+                # P2-E：改期消息也关联到同一待办（一条待办↔多条来源消息）
+                try:
+                    from localdigest.todos.store import link_todo_message
+                    link_todo_message(conn, todo_id, op.get("source_message_key"),
+                                      acct, "correction")
+                except Exception:  # noqa: BLE001
+                    pass
                 conn.commit()
                 op["updated_todo_id"] = todo_id
                 return "updated"
             # 时间没变（同事件同截止）→ 当作重复
             return "skipped_dedup"
-    # 近似重复：同一账号、同一来源、同标题且同截止 → 视为同一件事。
-    # 小模型不同轮次会给出措辞不同的 note（request_hash 因此不同），只靠
-    # request_hash 去重挡不住「同一条消息反复分析出多条几乎一样的待办」。
-    # 只在「同一条源消息」内合并：不同消息即使标题相同（如两次答辩通知）也各自保留。
-    # 同一群里、同截止、(标题相同或相似) 的 AI 待办视为同一件事 → 不再重复建。
-    # 小模型每轮标题措辞会变，这里用相似度而不是严格相等。
+    # 近似重复：只在「同一条源消息」内合并措辞变体。
+    # 小模型不同轮次会给同一条消息起不同标题，需要相似度兜住；
+    # 但不同消息（例如每天定时发的一模一样的通知）必须各建一份待办，
+    # 否则「同群 + 同截止 + 相似标题」会把跨天的重复通知全并成一条。
+    src_key = op.get("source_message_key") or ""
     rows = conn.execute(
-        "SELECT title, due_at FROM todos WHERE removed=0 AND id LIKE 'agent:%' "
+        "SELECT title, due_at, source_message_key FROM todos "
+        "WHERE removed=0 AND id LIKE 'agent:%' "
         "AND account=? AND source_group=? AND IFNULL(due_at,'')=IFNULL(?,'')",
         (acct, op.get("source_group", ""), op["due_at"]),
     ).fetchall()
     new_item = {"title": op["title"], "due_at": op["due_at"]}
     for row in rows:
-        title, due = row[0], row[1]
+        other_key = row["source_message_key"] or ""
+        # 来源不同 → 不是同一条消息的措辞变体，各自保留。
+        if src_key and other_key and src_key != other_key:
+            continue
+        title, due = row["title"], row["due_at"]
         if _same_event({"title": title, "due_at": due}, new_item):
             return "skipped_dedup"
 
+    # P0-7 重构时把上面的 rh 定义一并删掉，而这里仍在用 → NameError 直接吞掉
+    # 所有正常写库（日志里的「判定/写库失败：name 'rh' is not defined」）。
+    rh = op.get("request_hash")
     if rh and conn.execute(
-            "SELECT 1 FROM todos WHERE request_hash=? AND removed=0 AND account=?",
-            (rh, acct)).fetchone():
+            "SELECT 1 FROM todos WHERE request_hash=? AND removed=0 AND account=? "
+            "AND (source_message_key=? OR IFNULL(source_message_key,'')='')",
+            (rh, acct, src_key)).fetchone():
         return "skipped_dedup"
 
     # operation_id 末尾是子通知哈希；必须整段参与 id，否则同消息的多条子通知会撞主键
@@ -1052,6 +1650,21 @@ def upsert_notice_todo(conn: sqlite3.Connection, op: dict) -> str:
                 "ON CONFLICT(operation_id) DO NOTHING",
                 _base_vals)
     conn.commit()
+    # 手机日历/实时推送钩子（无回调时零副作用）
+    try:
+        from localdigest.sync.hooks import notify as _notify_todo_change
+        _notify_todo_change(tid, "upsert")
+    except Exception:  # noqa: BLE001
+        pass
+
+    # P2-E：多对多溯源——主消息 + 可能的改期消息都关联到该待办（旁路，异常全吞）
+    try:
+        from localdigest.todos.store import link_todo_message
+        link_todo_message(conn, tid, op.get("source_message_key"), acct, "source")
+        for _mk in (op.get("source_message_keys") or []):
+            link_todo_message(conn, tid, _mk, acct, "source")
+    except Exception:  # noqa: BLE001
+        pass
 
     # 新建成功后登记事件身份，供后续改期消息命中（老库无表则忽略）
     try:
@@ -1083,18 +1696,19 @@ def apply_notices(conn: sqlite3.Connection, msg: Message, notices: list[dict],
     字段（名单核对结果等），仅合并进 ignored 记录，不参与去重/待办。
     """
     # 修复 A（最后一道防线）：已进入审批流程的消息不再覆盖其审批行。
-    # 主入口在 collect/run_pipeline 的 handler 里提前短路（连 LLM 都省）；这里
-    # 兜住任何绕过 handler 直接调用本函数的路径，保证审批状态不被重判改写。
-    if has_approval_record(conn, msg):
+    # P0-6：rejected/blocked 且正文变化 → 只写 needs_review 提示，不擅自恢复。
+    _gate = approval_gate(conn, msg)
+    if _gate == "skip":
+        return []
+    if _gate == "needs_review":
+        mark_needs_review(conn, msg)
         return []
 
     ops = notice_to_todo_ops(msg, notices, group_name)
 
-    # 反向学习：按子通知的 request_hash 应用用户修正
+    # P0-7 反向学习：优先精确 request_hash，措辞漂移后退回消息身份匹配
     for op in ops:
-        fb = conn.execute(
-            "SELECT title, note, category, importance, due_at FROM feedback "
-            "WHERE request_hash=?", (op["request_hash"],)).fetchone()
+        fb = feedback_for_op(conn, op)
         if fb:
             if fb["title"]:
                 op["title"] = fb["title"]
@@ -1120,12 +1734,18 @@ def apply_notices(conn: sqlite3.Connection, msg: Message, notices: list[dict],
         result = "ignored"
         todo_id = None
         correction_target_id: str | None = None
+        change_type = ""
+        target_key: str | None = None
         if auto_approve:
-            result = upsert_notice_todo(conn, op)
-            if result == "created":
+            # 生产链路一律要求改期先审批：即使开自动审批，也不静默改截止时间。
+            result = upsert_notice_todo(conn, op, require_approval=True)
+            if result == "needs_time_approval":
+                result = "pending_approval"
+                correction_target_id = op.get("correction_target_id")
+            elif result == "created":
                 todo_id = "agent:" + op["operation_id"]
             elif result == "updated":
-                # 改期覆盖了旧待办：关联到被更新的那条，便于溯源
+                # 兼容直接调用（工具/测试）的旧返回值
                 todo_id = op.get("updated_todo_id")
             elif result == "skipped_dedup":
                 row = conn.execute(
@@ -1136,19 +1756,35 @@ def apply_notices(conn: sqlite3.Connection, msg: Message, notices: list[dict],
                 todo_id = row[0] if row else None
         else:
             result = "pending_approval"
-            # 手动审批模式：改期项先查出它要更新哪条既有待办，连同原文一起归档。
-            # approve() 读到 correction_target_id 后会走归并更新而非新建待办。
-            if op.get("is_correction"):
+            acct = _account()
+            group = op.get("source_group", "")
+            norm = _normalized_event_title(op.get("title", ""))
+
+            if op.get("is_repeat_exempt"):
+                # 定时白名单消息：不并进旧审批行、也不标成改期，
+                # 每天各生成一条独立待审批项。
+                pass
+            elif op.get("is_correction"):
+                # 改期链路：保持原行为，approve() 走归并更新原待办。
                 try:
-                    acct = _account()
-                    group = op.get("source_group", "")
-                    norm = _normalized_event_title(op.get("title", ""))
                     ekey = _event_key(acct, group, op.get("title", ""))
                     found = _find_event_todo(conn, ekey, acct, group, norm)
                     if found:
                         correction_target_id = found[0]
                 except Exception:  # noqa: BLE001 —— 查不到就当普通审批项处理
                     pass
+            else:
+                # 修改分流：排除 is_correction，避免与改期语义冲突。
+                rel = find_related_existing(conn, acct, group, op.get("title", ""))
+                if rel and rel["kind"] == "pending":
+                    # 原项未审批 → 直接改原审批消息，本条不再写 analysis_log
+                    if _merge_pending_analysis(conn, rel["key"], op, msg):
+                        results.append("merged_into_pending")
+                        continue
+                elif rel and rel["kind"] == "todo":
+                    # 原项已审批成待办 → 生成标注「修改」的审批项，批准时更新原待办
+                    change_type = "modification"
+                    target_key = rel["key"]
 
         _record_analysis(
             conn, msg, group_name,
@@ -1172,6 +1808,15 @@ def apply_notices(conn: sqlite3.Connection, msg: Message, notices: list[dict],
             result, todo_id,
             key=op["operation_id"], request_hash=op["request_hash"],
             correction_target_id=correction_target_id)
+        if change_type and target_key:
+            # 标记「修改」审批项：批准后更新原待办而非新建（老库缺列则降级为普通项）
+            try:
+                conn.execute(
+                    "UPDATE analysis_log SET change_type=?, target_key=? WHERE message_key=?",
+                    (change_type, target_key, op["operation_id"]))
+                conn.commit()
+            except sqlite3.OperationalError:
+                pass
         results.append(result)
     return results
 
@@ -1201,6 +1846,7 @@ def run_pipeline(msg_db_path: str | Path,
         for k, v in wechat_names.items():
             group_names.setdefault("wx:" + k, v)  # 微信 peer 带 wx: 前缀
     from localdigest.core.messages import get_account, set_account
+    from localdigest.account_context import restore_after_pipeline
     from localdigest import runlog
 
     prompt_tpl = prompts.effective_prompt()
@@ -1210,8 +1856,13 @@ def run_pipeline(msg_db_path: str | Path,
     try:
         def handler(msg: Message) -> None:
             gname = group_names.get(msg.peer, msg.peer)
-            # 修复 A：已进入审批流程的消息不再重判（与 collect 入口语义一致）
-            if has_approval_record(todo_conn, msg):
+            # 修复 A + P0-6：审批态短路；rejected/blocked 且正文变化只写提示
+            _gate = approval_gate(todo_conn, msg)
+            if _gate == "skip":
+                store.mark_analyzed(msg)
+                return
+            if _gate == "needs_review":
+                mark_needs_review(todo_conn, msg)
                 store.mark_analyzed(msg)
                 return
             b = backend
@@ -1241,6 +1892,7 @@ def run_pipeline(msg_db_path: str | Path,
             apply_notices(todo_conn, msg, notices, gname, auto_approve)
             store.mark_analyzed(msg)
 
+        _pipeline_account = [qq_account]
         set_account(qq_account)
         result = scan_once(msg_db_path, store, handler,
                            only_peers=only_peers, min_time=min_time)
@@ -1250,8 +1902,10 @@ def run_pipeline(msg_db_path: str | Path,
         # 微信扫描：从明文库遍历文本消息，同一 handler 判定
         if wechat_msg_db and Path(wechat_msg_db).exists():
             from localdigest.core.wechat_messages import iter_wechat_messages
+            _pipeline_account[0] = wechat_account
             set_account(wechat_account)
-            wm = iter_wechat_messages(wechat_msg_db)
+            # P0-18：min_time 下推到仓储层；Python 层再过滤一次保证兼容/幂等。
+            wm = iter_wechat_messages(wechat_msg_db, min_time=min_time)
             if min_time is not None:
                 wm = (m for m in wm if m.time >= min_time)
             if only_peers is not None:
@@ -1266,5 +1920,5 @@ def run_pipeline(msg_db_path: str | Path,
                 last_msg_id=max(result.last_msg_id, r2.last_msg_id))
         return result
     finally:
-        set_account(prev_account)
+        restore_after_pipeline(prev_account, _pipeline_account[0])
         todo_conn.close()

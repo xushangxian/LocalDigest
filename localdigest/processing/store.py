@@ -28,7 +28,8 @@ CREATE TABLE IF NOT EXISTS processed_messages (
     account      TEXT DEFAULT '',
     enrich_sig   TEXT DEFAULT '',      -- 上次成功记录时的富化能力指纹（仅媒体消息）
     fail_count   INTEGER DEFAULT 0,    -- 连续判定失败次数（指数退避用）
-    retry_after  REAL DEFAULT 0        -- 早于此 unix 时间戳不再重试
+    retry_after  REAL DEFAULT 0,       -- 早于此 unix 时间戳不再重试
+    msg_time     INTEGER DEFAULT 0     -- 消息原始发送时间（unix 秒），用于同正文跨天不判重
 );
 CREATE TABLE IF NOT EXISTS scan_progress (
     id           INTEGER PRIMARY KEY CHECK (id = 1),
@@ -38,6 +39,11 @@ CREATE TABLE IF NOT EXISTS scan_progress (
     last_scan_at TEXT NOT NULL
 );
 """
+
+
+# 同正文判重窗口：12 小时内视为重复转发；每天定时发送的相同通知相隔约 24 小时，
+# 必须放行才能每天各生成一份待办。可用 monkeypatch 在测试中调整。
+SAME_TEXT_DEDUP_WINDOW = 12 * 60 * 60
 
 
 def _now_iso() -> str:
@@ -85,6 +91,56 @@ def content_key(msg: Message) -> str:
     return hashlib.sha256(f"{_acct()}|{text}".encode("utf-8")).hexdigest()
 
 
+def is_dedup_exempt(msg: Message) -> bool:
+    """是否命中「定时重复通知各建一份」白名单。
+
+    供判重层与写库/审批层共用：白名单消息不只跳过 12 小时同正文判重，
+    还必须跳过「改期归并 / 相似标题合并」，否则每天各发一条的同文通知
+    会在写库层被覆盖成同一条待办。消息身份去重、内容变更重判、失败退避
+    等都不受影响；配置读取失败一律按「未豁免」处理，保证设置文件损坏时
+    退回原有安全行为。
+    """
+    try:
+        from localdigest import settings
+        items = settings.get_dedup_config().get("exemptions") or []
+    except Exception:  # noqa: BLE001 —— 配置异常不能影响判定链
+        return False
+    if not items:
+        return False
+
+    peer = str(getattr(msg, "peer", "") or "")
+    sender = str(getattr(msg, "sender_nick", "") or getattr(msg, "sender_uid", "") or "")
+    text = str(getattr(msg, "text", "") or "")
+    acct = _acct()
+    # 群名也能填：会话显示名由监听页维护，和群号一起作为 peer 候选。
+    peer_values = {peer}
+    try:
+        display = str(settings.get_peer_identity(peer).get("display") or "").strip()
+        if display:
+            peer_values.add(display)
+    except Exception:  # noqa: BLE001
+        pass
+
+    for item in items:
+        if item.get("account") and item["account"] != acct:
+            continue
+        want_peer = item.get("peer") or ""
+        if want_peer and want_peer not in peer_values:
+            continue
+        want_sender = item.get("sender") or ""
+        if want_sender and want_sender not in sender:
+            continue
+        want_keyword = item.get("keyword") or ""
+        if want_keyword and want_keyword not in text:
+            continue
+        return True
+    return False
+
+
+# 兼容旧的内部调用名；新代码统一用 is_dedup_exempt。
+_is_dedup_exempt = is_dedup_exempt
+
+
 class ProcessingStore:
     """同步 SQLite 台账（与本项目其余模块一致，用标准 sqlite3，不引 aiosqlite）。"""
 
@@ -98,6 +154,7 @@ class ProcessingStore:
             "ALTER TABLE processed_messages ADD COLUMN enrich_sig TEXT DEFAULT ''",
             "ALTER TABLE processed_messages ADD COLUMN fail_count INTEGER DEFAULT 0",
             "ALTER TABLE processed_messages ADD COLUMN retry_after REAL DEFAULT 0",
+            "ALTER TABLE processed_messages ADD COLUMN msg_time INTEGER DEFAULT 0",
         ):
             try:
                 self.conn.execute(stmt)
@@ -119,7 +176,24 @@ class ProcessingStore:
         return get_account()
 
     def record(self, msg: Message, media_signature: str = "") -> str:
-        """记录一条消息，返回 ``new`` / ``changed`` / ``pending`` / ``unchanged``。
+        """记录一条消息并返回四态；旁路写 messages 影子表（失败不影响判定）。
+
+        影子写入刻意放在判定逻辑之外：``_record_state`` 是原样的 P0 实现，
+        本方法只在其返回值上追加一次旁路落库。
+        """
+        state = self._record_state(msg, media_signature)
+        self._shadow_record(msg, state)
+        return state
+
+    def _shadow_record(self, msg: Message, state: str) -> None:
+        try:
+            from localdigest import shadow
+            shadow.record_message(self.conn, message_key(msg), msg, state)
+        except Exception:  # noqa: BLE001 —— 影子表失败不影响判定链
+            pass
+
+    def _record_state(self, msg: Message, media_signature: str = "") -> str:
+        """原样保留的判重逻辑（P0 行为），返回 ``new``/``changed``/``pending``/``unchanged``。
 
         - ``new``      ：首次见到，插入台账，state=pending
         - ``changed``  ：正文变了，或媒体富化能力指纹变了 → 重置 state=pending
@@ -143,18 +217,31 @@ class ProcessingStore:
         ).fetchone()
 
         if old is None:
-            # 同账号下这段正文已经分析过（另一个 msg_id / 重复消息）→ 直接跳过
-            if ck and self.conn.execute(
+            # 同正文判重只吞「同一天内的重复转发」：定时通知每天发同样内容时，
+            # msg_time 相隔约 24h，必须放行，否则每天都被当成重复而永不建待办。
+            # 老库行 msg_time=0（无法判断时间），保守放行、不误杀新消息。
+            msg_time = int(getattr(msg, "time", 0) or 0)
+            if ck and msg_time > 0 and self.conn.execute(
                     "SELECT 1 FROM processed_messages WHERE content_key=? "
-                    "AND state='analyzed' LIMIT 1", (ck,)).fetchone():
-                return "unchanged"
+                    "AND state='analyzed' AND msg_time>0 "
+                    "AND ABS(msg_time-?)<=? LIMIT 1",
+                    (ck, msg_time, SAME_TEXT_DEDUP_WINDOW)).fetchone():
+                # 白名单命中 → 只跳过这层同正文判重（例如 Q 群管家每天发的
+                # 晚自习请假）；同一条消息本身仍按 message_key 幂等。
+                if is_dedup_exempt(msg):
+                    from localdigest import runlog
+                    runlog.log(
+                        f"[判重豁免 msg#{msg.msg_id}] 定时通知白名单命中，"
+                        f"群={msg.peer} 发送者={msg.sender_nick or msg.sender_uid}")
+                else:
+                    return "unchanged"
             self.conn.execute(
                 "INSERT INTO processed_messages"
                 "(message_key, table_name, peer, msg_id, content_hash, content_key, "
-                "state, observed_at, account, enrich_sig) "
-                "VALUES (?,?,?,?,?,?,'pending',?,?,?)",
+                "state, observed_at, account, enrich_sig, msg_time) "
+                "VALUES (?,?,?,?,?,?,'pending',?,?,?,?)",
                 (key, msg.table, msg.peer, msg.msg_id, ch, ck,
-                 _now_iso(), self._account(), sig),
+                 _now_iso(), self._account(), sig, msg_time),
             )
             self.conn.commit()
             return "new"
@@ -176,6 +263,48 @@ class ProcessingStore:
             return "pending"
 
         return "unchanged"
+
+    def shadow_extract(self, msg: Message, status: str,
+                       confidence: float | None = None) -> None:
+        """富化后回填 messages 的 extract_*（旁路，失败只告警）。"""
+        try:
+            from localdigest import shadow
+            shadow.record_extract(self.conn, message_key(msg), msg, status, confidence)
+        except Exception:  # noqa: BLE001
+            pass
+
+    def shadow_training(self, msg: Message, group_name: str, notices: list[dict],
+                        history_titles: list[str] | None = None,
+                        identity: dict | None = None,
+                        source: str = "llm") -> None:
+        """记录一次判定的脱敏训练样本（旁路，失败只告警）。"""
+        try:
+            from localdigest import shadow
+            shadow.record_training(self.conn, message_key(msg), msg, group_name,
+                                   notices, history_titles, identity, source=source)
+        except Exception:  # noqa: BLE001
+            pass
+
+    def record_rule_drop(self, msg: Message, group_name: str,
+                         rule: str, reason: str) -> None:
+        """规则层确定丢弃的消息留一条审计行。
+
+        用最小列集 + INSERT OR IGNORE：绝不覆盖已经写入的真实判定行，
+        也不新增列（note 列由 MIGRATIONS 补齐）。失败只吞异常，不影响判定链。
+        """
+        try:
+            self.conn.execute(
+                "INSERT OR IGNORE INTO analysis_log "
+                "(message_key, account, table_name, peer, group_name, sender, "
+                " content, is_notice, note, result, analyzed_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, 'rule_dropped', ?)",
+                (message_key(msg), _acct(), msg.table, msg.peer, group_name or "",
+                 msg.sender_nick or "", (msg.text or "")[:500],
+                 f"rule={rule}; reason={reason}", _now_iso()),
+            )
+            self.conn.commit()
+        except Exception:  # noqa: BLE001 —— 审计旁路，绝不影响判定
+            pass
 
     def mark_analyzed(self, msg: Message) -> None:
         key = message_key(msg)

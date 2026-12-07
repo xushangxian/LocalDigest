@@ -67,7 +67,7 @@ def refresh_qq(progress: Callable[[str], None] | None = None,
                     "该账号（本程序会自动重新挂载）")
                 captured_now = bool(capture_qq_key(
                     str(kpath), timeout=90.0,
-                    progress=runlog.progress("qqkey", ui)))
+                    progress=runlog.progress("qqkey", ui, limit_window=60)))
         log("开始解密 QQ 库…")
         r = refresh_snapshot()
         if r.get("error"):
@@ -100,10 +100,35 @@ def refresh_wechat(progress: Callable[[str], None] | None = None,
     try:
         wxkey = accounts.active_key("wechat")
         log(f"当前微信账号：{accounts.account_label(wxkey)}（{wxkey or '未识别'}）")
+        # 多账号时把探测到的账号一次性列出来（含库数与最近活跃时间），
+        # 用户不必逐个切换「当前账号」试哪个才是自己登录的那个。
+        try:
+            found = [a for a in accounts.detect_wechat_accounts()
+                     if a.get("message_dbs")]
+            log(f"本次探测到 {len(found)} 个含消息库的微信账号（解密时会自动按密钥匹配归属）：")
+            for a in found:
+                dbs = a.get("message_dbs") or []
+                log(f"  - {accounts.account_label(a.get('key'))}｜{a.get('key')}｜"
+                    f"{len(dbs)} 个库｜{a.get('dir') or ''}")
+        except Exception:  # noqa: BLE001 —— 列举失败不影响解密
+            pass
         log("开始解密微信库（多账号时按密钥匹配）…")
         r = refresh_wechat_snapshot()
         if r.get("error"):
-            errs.append("微信：" + str(r["error"]))
+            err = str(r["error"])
+            errs.append("微信：" + err)
+            hints = {
+                "wechat_db_missing":
+                    "未找到 message_*.db；路径请填到 xwechat_files 根目录（不是账号目录/message 目录）",
+                "wechat_key_missing":
+                    "未取到密钥；请保持微信已登录运行，并查看 logs/wechatkey.log 定位失败点"
+                    "（微信装在非标准位置时，可设环境变量 LOCALDIGEST_WEIXIN_DLL 指向 Weixin.dll）",
+                "wechat_none_decrypted":
+                    "密钥与探测到的消息库不匹配；请确认当前登录的微信账号就是数据所属账号",
+            }
+            msg = f"微信解密失败：{err}。{hints.get(err, '请查看 logs/localdigest.log')}"
+            runlog.warn(msg, topic="decrypt")  # 主日志 + decrypt.log 双写
+            ui(msg)
         elif r.get("unchanged"):
             log("微信源库无变化，跳过")
         else:
@@ -172,3 +197,10 @@ def clear_label_cache() -> None:
     from localdigest import accounts
 
     accounts._label_cache.clear()
+    # 会话列表也随解密结果变化，必须让监听页下次枚举重新读库
+    try:
+        from localdigest.peers_service import invalidate_peers_cache
+
+        invalidate_peers_cache()
+    except Exception:  # noqa: BLE001 —— 缓存模块不可用时不影响解密主流程
+        pass

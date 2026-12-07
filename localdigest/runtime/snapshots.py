@@ -9,7 +9,7 @@ import os
 import time
 from pathlib import Path
 
-from localdigest import runlog
+from localdigest import runlog, settings
 from localdigest.config import config
 
 # Windows 上 os.replace 偶发 WinError 5/32（杀软扫描、别的句柄短暂打开目标），
@@ -53,6 +53,23 @@ def _safe_unlink(path: Path) -> None:
 
 _last_src_sig: tuple | None = None
 _wechat_last_sig: tuple | None = None
+
+
+def invalidate_source_signatures() -> None:
+    """清空三平台「源库没变化就跳过解密」的签名缓存。
+
+    用户在设置页修改聊天记录路径后必须调用：否则新路径的库会被旧签名
+    「unchanged」挡掉，点「保存并重新识别」看起来毫无反应。密钥 DPAPI 缓存
+    由解密模块自行按 key_path 管理，这里只负责快照签名。
+    """
+    global _last_src_sig, _wechat_last_sig, _dingtalk_last_sig
+    _last_src_sig = None
+    _wechat_last_sig = None
+    # 钉钉签名变量在本文件后面定义；模块导入完成后调用，必定已存在。
+    try:
+        _dingtalk_last_sig = None  # noqa: F821
+    except NameError:  # pragma: no cover —— 导入过程中的保护，正常不会走到
+        pass
 
 
 def _source_signature(src: Path) -> tuple:
@@ -107,7 +124,8 @@ def refresh_snapshot() -> dict:
             out["error"] = "qq_key_hex_invalid"
             return out
     if not key:
-        runlog.error("QQ 密钥缺失：请先登录该账号并点「解密当前账号」")
+        runlog.log_limited("QQ 密钥缺失：请先登录该账号并点「解密当前账号」",
+                           "ERROR", key="qq-key-missing")
         out["error"] = "key_missing"
         return out
 
@@ -132,6 +150,7 @@ def refresh_snapshot() -> dict:
 
     out["refreshed"] = True
     _last_src_sig = sig
+    runlog.log_recovered("qq-key-missing", "QQ 密钥已就绪，恢复扫描")
     runlog.log(f"QQ 解密完成 → {dst}")
     return out
 
@@ -158,18 +177,38 @@ def _auto_capture_wechat_key(
     返回 ``(key, owner_key)``；缓存写到归属账号自己的密钥路径，避免把 A 的钥匙
     存进 B 的缓存。没有任何账号被校验通过则返回 None。
     """
+    from localdigest import runlog
     from localdigest.core.discovery import discover_weixin_dll, find_wechat_pids
     from localdigest.core.memory_reader import DPAPICache
     from localdigest.core.wechat_key import extract_wechat_key
 
+    def note(msg: str, level: str = "log") -> None:
+        # 单独写 wechatkey.log：主日志只留最终结果，排障细节不刷屏
+        getattr(runlog, level)(f"[微信取钥] {msg}", topic="wechatkey")
+
     dlls = discover_weixin_dll()
     pids = find_wechat_pids()
+    note(f"探测到 {len(dlls)} 个 Weixin.dll、{len(pids)} 个微信进程")
+    for dll in dlls:
+        note(f"DLL 候选：{dll}")
+    if not dlls:
+        note("未找到 Weixin.dll：若微信装在非标准位置，请设置环境变量 "
+             "LOCALDIGEST_WEIXIN_DLL 指向该 dll 文件", "warn")
+    if not pids:
+        note("未发现运行中的微信进程：密钥只在微信运行时存在于内存，"
+             "请先启动微信并登录", "warn")
     if not dlls or not pids:
         return None
+
+    dll = dlls[0]
+    note(f"使用 DLL：{dll}")
     for pid in pids:
         for db, owner_key in db_owners:
+            def progress(text: str, _pid=pid, _db=db) -> None:
+                note(f"PID {_pid} / {Path(_db).name}：{text}")
+
             try:
-                hexkey = extract_wechat_key(dlls[0], db, pid)
+                hexkey = extract_wechat_key(dll, db, pid, progress=progress)
                 if hexkey:
                     key = bytes.fromhex(hexkey)
                     # 归属账号：把钥匙存到它自己的缓存，供后续刷新直接用
@@ -177,9 +216,12 @@ def _auto_capture_wechat_key(
                     owner_kp = accounts.account_key_path(owner_key)
                     owner_kp.parent.mkdir(parents=True, exist_ok=True)
                     DPAPICache(str(owner_kp)).store(key)
+                    note(f"取钥成功，归属账号 {owner_key}")
                     return key, owner_key
-            except Exception:  # noqa: BLE001 —— 非本账号 / 进程退出，试下一个
+            except Exception as e:  # noqa: BLE001 —— 非本账号 / 进程退出，试下一个
+                note(f"PID {pid} / {Path(db).name} 异常：{type(e).__name__}: {e}", "warn")
                 continue
+    note("所有「进程 × 账号库」组合均未取到有效密钥", "warn")
     return None
 
 
@@ -224,7 +266,7 @@ def refresh_wechat_snapshot() -> dict:
             if captured:
                 key = captured[0]
         if not key:
-            runlog.warn("微信密钥缺失（需管理员权限且微信已登录）")
+            runlog.warn("微信密钥缺失（详见 logs/wechatkey.log：DLL/进程/候选密钥逐项诊断）")
             out["error"] = "wechat_key_missing"
             return out
         return _write_wechat_plain(key, msgs, contacts, Path(outdir), out,
@@ -292,7 +334,7 @@ def refresh_wechat_snapshot() -> dict:
                 found = (key, owner)
 
     if not found:
-        runlog.warn("微信密钥缺失/无账号可解（需管理员权限且微信已登录）")
+        runlog.warn("微信密钥缺失/无账号可解（详见 logs/wechatkey.log 逐项诊断）")
         out["error"] = "wechat_key_missing"
         return out
 
@@ -398,7 +440,7 @@ def auto_capture_qq_key() -> None:
         from localdigest.core.qq_key import capture_qq_key
         cache_path.parent.mkdir(parents=True, exist_ok=True)
         got = capture_qq_key(str(cache_path), timeout=600.0,
-                             progress=runlog.progress("qqkey"))
+                             progress=runlog.progress("qqkey", limit_window=60))
         if not got:
             runlog.warn("自动取钥未成功：请登录 QQ 后点「解密当前账号」", topic="qqkey")
     except Exception as e:  # noqa: BLE001
@@ -506,17 +548,22 @@ def refresh_dingtalk_snapshot(*, allow_key_capture: bool = True) -> dict:
         runlog.warn("钉钉解密 integrity_check 未通过，数据可能部分可读")
     else:
         runlog.log(f"钉钉解密完成 → {dst}")
-        # 名单/表格类富文本内嵌图不在 im_image_info、且钉钉缓存清理激进；
-        # 趁解密刚完成、缓存还在，立刻 OCR + 落盘快照到项目自己的目录。
-        try:
-            from localdigest.media.dt_media_snapshot import capture_from_cache
-            meta = dtkey.read_meta(dst)
-            snap_base = meta.get("base_dir") or (src.parent.parent if src else "")
-            if snap_base:
-                cap = capture_from_cache(snap_base, on_log=runlog.log)
-                out["media_snapshot"] = cap
-                if cap.get("captured"):
-                    runlog.log(f"钉钉图片快照：新增 {cap['captured']} 张（含名单/表格）")
-        except Exception as e:  # noqa: BLE001 —— 快照失败不影响解密主流程
-            runlog.warn(f"钉钉图片快照跳过：{type(e).__name__}: {e}")
+        # 名单/表格类富文本内嵌图不在 im_image_info、且钉钉缓存清理激进。
+        # 预抓（解密后立刻 OCR 全部缓存）默认关闭：它会在后台加载 RapidOCR/
+        # ONNXRuntime 线程池，实测让首轮多烧约 190 秒 CPU、多占 100MB。
+        # 真正有内嵌图消息需要富化时，enrich 会按需查快照/即时 OCR。
+        if settings.get_media_config().get("dt_snapshot_on_refresh"):
+            try:
+                from localdigest.media.dt_media_snapshot import capture_from_cache
+                meta = dtkey.read_meta(dst)
+                snap_base = meta.get("base_dir") or (src.parent.parent if src else "")
+                if snap_base:
+                    cap = capture_from_cache(snap_base, on_log=runlog.log)
+                    out["media_snapshot"] = cap
+                    if cap.get("captured"):
+                        runlog.log(f"钉钉图片快照：新增 {cap['captured']} 张（含名单/表格）")
+            except Exception as e:  # noqa: BLE001 —— 快照失败不影响解密主流程
+                runlog.warn(f"钉钉图片快照跳过：{type(e).__name__}: {e}")
+        else:
+            out["media_snapshot"] = {"skipped": True, "reason": "on_demand"}
     return out

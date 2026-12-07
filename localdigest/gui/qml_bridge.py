@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import json
 import re
+from pathlib import Path
 from typing import Callable
 
 from PySide6.QtCore import (
@@ -36,6 +37,41 @@ from localdigest.gui import fmt
 # QML 侧：import LocalDigest 1.0
 QML_IMPORT_NAME = "LocalDigest"
 QML_IMPORT_MAJOR_VERSION = 1
+
+# 11 套品牌主题。与 settings.THEME_KEYS / DesignTokens.qml.themes 保持一致。
+# 前四套为原有主题，后七套取自「小安鱼篓 AnBasket · 主题色库 v1.1」（综合.html）。
+# 注意：本层按架构约定不得 import settings 业务模块，故在此重复一份元信息；
+# 主题 key 从 facade.appearance()["theme"] 读取（那里已做白名单校验）。
+# accent / bg_color 用于 Main.qml 的 applyTheme()——Theme 单例属性被赋值后会
+# 断开 palette 绑定，所以切主题时必须连同这两个值一起重算并重新赋值。
+# dark=True 的主题（墨夜）走深色色板，Main.qml 会同步设置 Theme.isDark。
+_THEMES: dict[str, dict[str, str]] = {
+    # 默认主题晴湖蓝放在首位：themeList() 按此顺序生成设置页卡片。
+    "blue":     {"label": "晴湖蓝", "accent": "#3A5D88", "bg": "#ffffff",
+                 "logo": "logo_blue.png", "ico": "app_blue.ico", "tray": "tray_blue.png"},
+    "bamboo":   {"label": "暖竹青", "accent": "#2F6F63", "bg": "#ffffff",
+                 "logo": "logo.png", "ico": "app.ico", "tray": "tray.png"},
+    "pink":     {"label": "桃夭粉", "accent": "#A34C66", "bg": "#ffffff",
+                 "logo": "logo_pink.png", "ico": "app_pink.ico", "tray": "tray_pink.png"},
+    "ink":      {"label": "黑白墨", "accent": "#1C1A17", "bg": "#ffffff",
+                 "logo": "logo_ink.png", "ico": "app_ink.ico", "tray": "tray_ink.png"},
+    "dusk":     {"label": "霜霭紫", "accent": "#544B8B", "bg": "#ffffff",
+                 "logo": "logo_dusk.png", "ico": "app_dusk.ico", "tray": "tray_dusk.png"},
+    "sakura":   {"label": "樱序粉", "accent": "#A81F57", "bg": "#fff9fb",
+                 "logo": "logo_sakura.png", "ico": "app_sakura.ico", "tray": "tray_sakura.png"},
+    "camel":    {"label": "沙丘棕", "accent": "#8B5E38", "bg": "#ffffff",
+                 "logo": "logo_camel.png", "ico": "app_camel.ico", "tray": "tray_camel.png"},
+    "tide":     {"label": "潮汐青", "accent": "#22707F", "bg": "#ffffff",
+                 "logo": "logo_tide.png", "ico": "app_tide.ico", "tray": "tray_tide.png"},
+    "terra":    {"label": "暮橘陶", "accent": "#A44C2F", "bg": "#ffffff",
+                 "logo": "logo_terra.png", "ico": "app_terra.ico", "tray": "tray_terra.png"},
+    "celadon":  {"label": "青瓷蓝", "accent": "#3B5A69", "bg": "#ffffff",
+                 "logo": "logo_celadon.png", "ico": "app_celadon.ico", "tray": "tray_celadon.png"},
+    "midnight": {"label": "墨夜深", "accent": "#4FBFAE", "bg": "#152229", "dark": "1",
+                 "logo": "logo_midnight.png", "ico": "app_midnight.ico",
+                 "tray": "tray_midnight.png"},
+}
+DEFAULT_THEME = "blue"
 
 
 # --------------------------------------------------------------------------- 线程
@@ -530,7 +566,12 @@ def _name_list_display(item: dict) -> dict:
     elif result == "not_found":
         label, tone = "名单未选中", "warning"
     elif result == "unavailable":
-        label, tone = "名单无法判断", "neutral"
+        summary = str(item.get("name_list_summary") or "")
+        if "未设置" in summary:
+            # 未配置本群身份：醒目提醒用户去设置，而不是灰色的「无法判断」
+            label, tone = "未设置群身份", "warning"
+        else:
+            label, tone = "名单无法判断", "neutral"
     else:
         label, tone = "", "neutral"
 
@@ -554,11 +595,106 @@ def _name_list_display(item: dict) -> dict:
     }
 
 
+_HIT_GROUP_RE = re.compile(r"全体|所有同学|各位同学|同学们|大家|全班")
+
+
+def _points_list(raw) -> list[str]:
+    """把 JSON 字符串 / list 统一成去空字符串列表。"""
+    if isinstance(raw, list):
+        vals = raw
+    else:
+        try:
+            vals = json.loads(raw or "[]")
+        except (TypeError, ValueError):
+            vals = []
+    if not isinstance(vals, list):
+        return []
+    return [str(v).strip() for v in vals if str(v).strip()]
+
+
+def _my_aliases(snapshot: str) -> list[str]:
+    """从身份摘要里取我的称呼；摘要由 prompts.identity_summary 生成。"""
+    text = str(snapshot or "")
+    names = [a.strip() for a in re.findall(r"「([^」]+)」", text) if a.strip()]
+    if names:
+        return names[:8]
+    # 老数据/自定义摘要可能没有书名号，退化为按顿号切短词。
+    plain = text.replace("我是", "").replace("群里也叫", "")
+    return [p.strip(" 。，,；;：:") for p in re.split(r"[，,。；;]", plain)
+            if 2 <= len(p.strip(" 。，,；;：:")) <= 12][:8]
+
+
+def _hit_source_display(item: dict) -> dict:
+    """命中来源标签：与「与我有关」正交，只描述证据从哪来。
+
+    绝不改 identity_relevance：OCR 名单命中时仍由原判定链决定「与我有关」，
+    这里只额外标注「图片名单命中 / 双重命中」，便于跨机核对。
+    """
+    rel = str(item.get("identity_relevance") or "").strip().lower()
+    snapshot = str(item.get("identity_snapshot") or "")
+    aliases = _my_aliases(snapshot)
+    content = str(item.get("content") or "")
+    related = _points_list(item.get("related_points"))
+    blob = content + "\n" + "\n".join(related)
+    hit_names = [n for n in aliases if n in blob]
+    text_hit = bool(hit_names)
+
+    name_result = str(item.get("name_list_result") or "").strip().lower()
+    image_hit = name_result == "selected"
+    image_pending = name_result == "unavailable" and bool(
+        text_hit or rel in ("related", "uncertain"))
+    group_hit = (rel == "related" and not text_hit
+                 and any(_HIT_GROUP_RE.search(p) for p in related))
+
+    if text_hit and image_hit:
+        label, tone = "双重命中", "success"
+    elif text_hit:
+        label, tone = "正文点名", "success"
+    elif image_hit:
+        label, tone = "图片名单命中", "success"
+    elif image_pending:
+        label, tone = "命中待核", "warning"
+    elif group_hit:
+        label, tone = "群体包含", "neutral"
+    else:
+        label, tone = "未命中", "neutral"
+
+    summary = str(item.get("name_list_summary") or "").strip()
+    matches = _points_list(item.get("name_list_matches"))
+    matched_names = [n for n in aliases if any(n in m for m in matches)]
+    evidence: list[str] = []
+    if hit_names:
+        evidence.append("正文点名：" + "/".join(hit_names[:2]))
+    if image_hit:
+        who = "/".join(matched_names[:2]) or "OCR"
+        detail = ("｜" + summary[:48]) if summary and summary not in who else ""
+        evidence.append("名单命中：" + who + detail)
+    elif image_pending and summary:
+        evidence.append("名单待核：" + summary[:60])
+    if group_hit:
+        group_point = next((p for p in related if _HIT_GROUP_RE.search(p)), "")
+        if group_point:
+            evidence.append("群体包含：" + group_point[:60])
+
+    return {
+        "hit_source_text": label,
+        "hit_source_tone": tone,
+        "hit_evidence_text": "；".join(evidence),
+    }
+
+
+def _display_sender(sender: str) -> str:
+    """未解析的 QQ 加密 uid 显示为短标签，避免整串随机字符像乱码。"""
+    s = str(sender or "")
+    m = re.fullmatch(r"u_([A-Za-z0-9_-]{6})[A-Za-z0-9_-]+", s)
+    return f"成员 {m.group(1)}…" if m else s
+
+
 def build_approval_record(item: dict) -> dict:
     return {
         "message_key": str(item.get("message_key") or ""),
         "group": str(item.get("group_name") or ""),
-        "sender": str(item.get("sender") or ""),
+        "sender": _display_sender(str(item.get("sender") or "")),
         "content": str(item.get("content") or ""),
         "title": str(item.get("title") or ""),
         "note": str(item.get("note") or ""),
@@ -568,15 +704,19 @@ def build_approval_record(item: dict) -> dict:
         "importance_text": fmt.IMPORTANCE_NAMES.get(
             str(item.get("importance") or "mid"), "中"),
         "when": str(item.get("analyzed_at") or ""),
-        # 真实 result 值；队列里只会出现 pending_approval。
+        # 修改关联：'modification' 表示这条是对既有待办的修改（批准时更新原待办）
+        "change_type": str(item.get("change_type") or ""),
+        # 真实 result 值：pending_approval 或（P0-6）needs_review 变更待恢复。
         "status": str(item.get("result") or "pending_approval"),
         **_identity_display(item),
         **_name_list_display(item),
+        **_hit_source_display(item),
     }
 
 
 def approval_signature(records: list[dict]) -> tuple:
-    keys = ("message_key", "group", "sender", "content", "title", "when")
+    keys = ("message_key", "group", "sender", "content", "title", "when",
+            "hit_source_text", "hit_evidence_text")
     return tuple(tuple(r.get(k) for k in keys) for r in records)
 
 
@@ -605,6 +745,10 @@ class ApprovalsModel(QAbstractListModel):
     NameListToneRole = Qt.UserRole + 19
     NameListMatchesRole = Qt.UserRole + 20
     NameListSummaryRole = Qt.UserRole + 21
+    ChangeTypeRole = Qt.UserRole + 22
+    HitSourceTextRole = Qt.UserRole + 23
+    HitSourceToneRole = Qt.UserRole + 24
+    HitEvidenceTextRole = Qt.UserRole + 25
 
     _ROLES = {
         MessageKeyRole: b"messageKey",
@@ -628,6 +772,10 @@ class ApprovalsModel(QAbstractListModel):
         NameListToneRole: b"nameListTone",
         NameListMatchesRole: b"nameListMatches",
         NameListSummaryRole: b"nameListSummary",
+        ChangeTypeRole: b"changeType",
+        HitSourceTextRole: b"hitSourceText",
+        HitSourceToneRole: b"hitSourceTone",
+        HitEvidenceTextRole: b"hitEvidenceText",
     }
 
     def __init__(self, parent=None) -> None:
@@ -666,6 +814,10 @@ class ApprovalsModel(QAbstractListModel):
             self.NameListToneRole: row["name_list_tone"],
             self.NameListMatchesRole: row["name_list_matches"],
             self.NameListSummaryRole: row["name_list_summary"],
+            self.ChangeTypeRole: row["change_type"],
+            self.HitSourceTextRole: row["hit_source_text"],
+            self.HitSourceToneRole: row["hit_source_tone"],
+            self.HitEvidenceTextRole: row["hit_evidence_text"],
         }.get(role)
 
     def set_rows(self, items: list[dict]) -> bool:
@@ -1050,11 +1202,41 @@ def infer_runlog_source(message: str) -> str:
     return "通用"
 
 
-def parse_runlog_fields(line: str) -> dict:
+def infer_runlog_layer(message: str) -> str:
+    """旧文本日志（无结构化 layer）的层级推断，仅用于界面展示。"""
+    text = str(message or "").lstrip()[:24]
+    hints = (
+        ("[富化", "富化"), ("[判重", "判重"), ("[重复", "判重"),
+        ("[审批", "审批"), ("[写库", "写库"), ("[推送", "推送"),
+        ("[LLM-CALL", "AI"), ("[AI", "AI"),
+        ("手动刷新", "采集"), ("扫描完成", "采集"), ("采集轮次", "采集"),
+    )
+    for needle, label in hints:
+        if text.startswith(needle):
+            return label
+    return "通用"
+
+
+def parse_runlog_fields(line) -> dict:
     """拆出时间 / 级别 / 来源 / 正文，供日志页分层显示。
 
-    原始整行仍会以 ``line`` 提供，复制/排错时不会丢信息。
+    优先接受 runlog 的结构化 dict（真实 topic 作来源）；旧字符串仍走文本解析，
+    保证日志文件/测试里的历史行也能显示。原始整行始终以 ``line`` 提供。
     """
+    if isinstance(line, dict):
+        source = str(line.get("topic") or "").strip()
+        source_map = {"qqkey": "QQ", "decrypt": "解密", "wechatkey": "微信",
+                      "wechat": "微信", "analysis": "AI", "paths": "设置"}
+        source = source_map.get(source, source) or "通用"
+        message = str(line.get("message") or line.get("line") or "")
+        return {
+            "time": str(line.get("time") or ""),
+            "level": str(line.get("level") or ""),
+            "source": source,
+            "layer": str(line.get("layer") or "") or infer_runlog_layer(message),
+            "message": message,
+            "line": str(line.get("line") or ""),
+        }
     text = str(line)
     time_text = ""
     rest = text
@@ -1079,6 +1261,7 @@ def parse_runlog_fields(line: str) -> dict:
         "time": time_text,
         "level": level,
         "source": infer_runlog_source(rest),
+        "layer": infer_runlog_layer(rest),
         "message": rest if (time_text or level) else text,
         "line": text,
     }
@@ -1093,6 +1276,7 @@ class RunlogModel(QAbstractListModel):
     TimeRole = Qt.UserRole + 3
     MessageRole = Qt.UserRole + 4
     SourceRole = Qt.UserRole + 5
+    LayerRole = Qt.UserRole + 6
 
     _ROLES = {
         LevelRole: b"level",
@@ -1100,6 +1284,7 @@ class RunlogModel(QAbstractListModel):
         TimeRole: b"time",
         MessageRole: b"message",
         SourceRole: b"source",
+        LayerRole: b"stage",
     }
 
     def __init__(self, parent=None, max_rows: int = 3000) -> None:
@@ -1127,6 +1312,8 @@ class RunlogModel(QAbstractListModel):
             return row["message"]
         if role == self.SourceRole:
             return row["source"]
+        if role == self.LayerRole:
+            return row.get("layer", "通用")
         return None
 
     def append_lines(self, lines) -> int:
@@ -1193,19 +1380,29 @@ class Backend(QObject):
     aiModelChanged = Signal()
     aiAnalyzeFinished = Signal(str)
     aiAnalyzeFailed = Signal(str)
+    attachmentReady = Signal(str, str)      # 附件解析完成：(文件名, 文本)
+    attachmentFailed = Signal(str)          # 附件解析失败：错误信息
     aiChatFinished = Signal(str)
     analysisChanged = Signal()          # 分析结果条数变了（送审按钮的可用状态依赖它）
     aiUsageChanged = Signal()           # 最近一次调用的 token 用量变了
     runlogFilterChanged = Signal()
     runlogSearchChanged = Signal()
     runlogLevelChanged = Signal()
+    runlogLayerChanged = Signal()
+    runlogPausedChanged = Signal()
     peersChanged = Signal()
+    monitorScopeChanged = Signal()
     decryptProgress = Signal(str)
     decryptFinished = Signal(dict)
     # 单平台取钥解密：进度/完成携带平台标识（qq / wechat / dingtalk）
     decryptPlatformProgress = Signal(str, str)   # (platform, text)
     decryptPlatformFinished = Signal(str, dict)  # (platform, result)
     scanFinished = Signal(dict)
+    # 「保存并重新识别」的即时反馈：点击后先 started（含路径解析摘要），
+    # 后台重扫结束再 finished。原先只有一次性返回值 + 短暂 toast，用户
+    # 单点一次看不到任何「进行中」状态，以为按钮没反应。
+    sourcePathsStarted = Signal(str)
+    sourcePathsFinished = Signal(bool, str)      # (ok, summary)
 
     def __init__(self, facade, parent=None) -> None:
         super().__init__(parent)
@@ -1215,6 +1412,8 @@ class Backend(QObject):
         self._calendar_day_model = TodosModel(self)
         self._approvals = ApprovalsModel(self)
         self._peers = PeersModel(self)
+        self._peers_sig = None  # refreshPeers 内容签名：未变则跳过模型重建
+        self._monitor_scope_empty = False  # 首启引导：监听范围为空（缓存，不在 getter 里读配置）
         self._runlog = RunlogModel(self)
         # 默认「全部」：筛选栏里必须有一个被选中的项，否则启动时五个按钮
         # 全是未选中态，用户会以为按钮失效。已完成任务由分组排到最后。
@@ -1222,6 +1421,8 @@ class Backend(QObject):
         self._todo_search = ""
         self._approval_search = ""
         self._approval_category = ""
+        self._show_low_relevance = False     # P0-13：默认过滤低相关审批项
+        self._show_filtered = False          # 规则丢弃审计（与低相关互斥）
         self._calendar_month = None          # "YYYY-MM"，None = 跟随当前月份
         self._selected_day = None            # "YYYY-MM-DD"
         self._calendar_rows: list[dict] = []
@@ -1232,13 +1433,18 @@ class Backend(QObject):
         self._ai_usage: dict = {}            # 最近一次调用的 token 用量
         self._ai_calls = 0                   # 本次打开的会话累计调用次数
         self._ai_total_tokens = 0
+        self._usage_ledger: dict = {}        # 进程累计（本地/网络API 分开）
         self._runlog_only_errors = False
         self._runlog_search = ""
         self._runlog_level = ""
+        self._runlog_layer = ""
+        self._runlog_paused = False
+        self._force_all_llm = False         # P4 分类器逃生：强制全量走 LLM
         self._settings: dict = {}           # 设置页最近一次读取的完整快照
         self._account_info = ""
         self._bg_color = "#ffffff"
-        self._accent = "#0369A1"
+        self._accent = "#3A5D88"
+        self._theme = DEFAULT_THEME
         self._font_size = 12
         self._opacity = 0.97
         self._always_on_top = False
@@ -1246,6 +1452,34 @@ class Backend(QObject):
         self._runlog_seq = 0
         self._runlog_primed = False
         self._pool = QThreadPool(self)
+        # 启动时就把持久化的主题同步进来：Main.qml 的 Component.onCompleted
+        # 会立即读 themeName/accentColor 应用外观。此前这里写死 DEFAULT_THEME，
+        # 导致重启先闪蓝、直到用户点开设置页触发 loadSettings() 才切成粉色。
+        self._restore_theme_from_settings()
+
+    def _restore_theme_from_settings(self) -> None:
+        """从持久化 appearance 回填主题三元组（构造时调用一次）。
+
+        与 loadSettings() 用同一份白名单 + 同一套「主题色优先于自定义色」规则，
+        但只读 appearance 一个分组、不 emit 信号（此时 QML 尚未建立连接）。
+        任何读取异常都退回默认蓝，绝不让主题读取挡住窗口创建。
+        """
+        try:
+            app = dict(getattr(self._facade, "appearance", lambda: {})() or {})
+        except Exception:  # noqa: BLE001
+            app = {}
+        key = app.get("theme")
+        if key not in _THEMES:
+            key = DEFAULT_THEME
+        meta = _THEMES[key]
+        self._theme = key
+        self._accent = meta["accent"]
+        self._bg_color = meta["bg"]
+        try:
+            self._font_size = int(app.get("font_size") or self._font_size)
+            self._opacity = float(app.get("opacity") or self._opacity)
+        except (TypeError, ValueError):
+            pass
 
     # ---------------------------------------------------------- 暴露给 QML
     @Property(TodosModel, constant=True)
@@ -1292,6 +1526,26 @@ class Backend(QObject):
     @Property(str, notify=approvalsFilterChanged)
     def approvalCategory(self) -> str:  # noqa: N802
         return self._approval_category
+
+    @Property(bool, notify=approvalsFilterChanged)
+    def showLowRelevance(self) -> bool:  # noqa: N802
+        """P0-13：是否显示「低相关」审批项（默认关闭）。"""
+        return self._show_low_relevance
+
+    @Property(bool, notify=monitorScopeChanged)
+    def monitorScopeEmpty(self) -> bool:  # noqa: N802
+        """没有可监听会话，或尚未勾选任何会话（首启引导用）。"""
+        return self._monitor_scope_empty
+
+    @Property(bool, notify=approvalsFilterChanged)
+    def showFiltered(self) -> bool:  # noqa: N802
+        """是否显示规则层丢弃的审计记录（只读，不可审批）。"""
+        return self._show_filtered
+
+    @Property(bool, notify=settingsSaved)
+    def forceAllLlm(self) -> bool:  # noqa: N802
+        """P4：分类器逃生开关，True 时无视权重一律走 LLM。"""
+        return self._force_all_llm
 
     @Property(bool, notify=busyChanged)
     def busy(self) -> bool:
@@ -1598,6 +1852,23 @@ class Backend(QObject):
     def toggleCalendarDayDetail(self, row: int) -> None:  # noqa: N802
         self._calendar_day_model.toggle_expanded(row)
 
+    @Slot(int, result="QVariantList")
+    def todoSources(self, row: int) -> list:  # noqa: N802
+        """P2-E：待办的全部来源消息（含改期消息），供详情展示。"""
+        todo_id = self._todos.id_at(row)
+        if not todo_id:
+            return []
+        try:
+            from localdigest.todos.store_sync import _conn
+            conn = _conn()
+            try:
+                from localdigest.todos.store import todo_sources
+                return todo_sources(conn, todo_id)
+            finally:
+                conn.close()
+        except Exception:  # noqa: BLE001
+            return []
+
     @Slot(int, result="QVariantMap")
     def todoRecord(self, row: int) -> dict:  # noqa: N802
         """编辑弹窗取整行字段（QML 不能直接调 model 的 Python 方法）。
@@ -1703,7 +1974,22 @@ class Backend(QObject):
     # ---------------------------------------------------------- 审批
     @Slot()
     def refreshApprovals(self) -> None:  # noqa: N802
-        items = self._facade.pending_approvals(limit=200)
+        if self._show_filtered:
+            # 规则丢弃审计：只读记录，不并入待审批/变更恢复。
+            try:
+                items = list(self._facade.filtered_records(limit=200) or [])
+            except Exception:  # noqa: BLE001 —— 老 facade 无此接口时显示空
+                items = []
+        else:
+            # P0-13：默认过滤低相关项，记录不物理删除；开关开启后一并显示。
+            items = list(self._facade.pending_approvals(
+                limit=200, include_low_relevance=self._show_low_relevance) or [])
+            # P0-6：并入「变更待人工恢复」（曾拒绝/屏蔽且正文被改）。
+            # 这些行 status=needs_review，用户批准即人工恢复审批；不自动重建。
+            try:
+                items += list(self._facade.needs_review_queue(limit=200) or [])
+            except Exception:  # noqa: BLE001 —— 老 facade 无此方法时按原行为
+                pass
         if self._approval_category:
             def _cat(it: dict) -> str:
                 raw = str(it.get("category") or "other")
@@ -1741,6 +2027,30 @@ class Backend(QObject):
         self.approvalsFilterChanged.emit()
         self.refreshApprovals()
 
+    @Slot(bool)
+    def setShowLowRelevance(self, show: bool) -> None:  # noqa: N802
+        """P0-13：切换是否显示低相关审批项（仅影响展示，不改审批状态）。"""
+        show = bool(show)
+        if show == self._show_low_relevance:
+            return
+        self._show_low_relevance = show
+        if show:
+            self._show_filtered = False
+        self.approvalsFilterChanged.emit()
+        self.refreshApprovals()
+
+    @Slot(bool)
+    def setShowFiltered(self, show: bool) -> None:  # noqa: N802
+        """切换规则丢弃审计视图（与低相关互斥）。"""
+        show = bool(show)
+        if show == self._show_filtered:
+            return
+        self._show_filtered = show
+        if show:
+            self._show_low_relevance = False
+        self.approvalsFilterChanged.emit()
+        self.refreshApprovals()
+
     @Slot(int, result="QVariantMap")
     def approvalRecord(self, row: int) -> dict:  # noqa: N802
         """详情面板读取一行完整字段（键名与 QML role 保持一致）。"""
@@ -1770,6 +2080,9 @@ class Backend(QObject):
             "nameListTone": rec.get("name_list_tone", "neutral"),
             "nameListMatches": rec.get("name_list_matches", ""),
             "nameListSummary": rec.get("name_list_summary", ""),
+            "hitSourceText": rec.get("hit_source_text", ""),
+            "hitSourceTone": rec.get("hit_source_tone", "neutral"),
+            "hitEvidenceText": rec.get("hit_evidence_text", ""),
         }
 
     @Slot()
@@ -1835,9 +2148,15 @@ class Backend(QObject):
             "notify": dict(facade.notify_config() or {}),
             "llm": dict(facade.llm_config() or {}),
             "push": dict(facade.push_config() or {}),
+            "sync": dict(getattr(facade, "sync_config", lambda: {})() or {}),
             "window": dict(facade.window_config() or {}),
             "appearance": dict(facade.appearance() or {}),
             "auto_approve": bool(facade.auto_approve()),
+            # P4 分类器逃生开关（settings.json 的 ml.classifier，供设置页回填）
+            # getattr 兜底：FakeFacade/老 facade 无此方法时按「关闭」处理
+            "classifier": dict(getattr(facade, "classifier_config", lambda: {})() or {}),
+            # 定时通知判重豁免（设置页「扫描与提醒」可增删）
+            "dedup": dict(getattr(facade, "dedup_config", lambda: {})() or {}),
             # 阶段 13：媒体富化开关与依赖可用性（供设置页三个开关回填/显示状态）
             # getattr 兜底：老版本/测试 FakeFacade 没有这两个方法时按「全关+未知」处理
             "media": dict(getattr(facade, "media_config", lambda: {})() or {}),
@@ -1848,9 +2167,14 @@ class Backend(QObject):
             "monitor_start": self.monitorStartText(),
             "subscription_url": facade.subscription_url(),
         }
+        self._force_all_llm = bool(self._settings["classifier"].get("force_all_llm", False))
         app = self._settings["appearance"]
-        self._bg_color = app.get("bg_color") or self._bg_color
-        self._accent = app.get("accent") or self._accent
+        self._theme = app.get("theme") if app.get("theme") in _THEMES else DEFAULT_THEME
+        theme_meta = _THEMES[self._theme]
+        # 主题色优先于旧的自定义 accent/bg_color：选择主题后应看到该主题的完整配色，
+        # 否则残留的自定义色会让界面与 logo 不配套。
+        self._accent = theme_meta["accent"]
+        self._bg_color = theme_meta["bg"]
         self._font_size = int(app.get("font_size") or self._font_size)
         self._opacity = float(app.get("opacity") or self._opacity)
         self._account_info = self._build_account_info()
@@ -1890,6 +2214,58 @@ class Backend(QObject):
     def accentColor(self) -> str:  # noqa: N802
         return self._accent
 
+    @Property(str, notify=appearanceChanged)
+    def themeName(self) -> str:  # noqa: N802
+        """当前主题 key；可选值见 _THEMES（共 11 套）。"""
+        return self._theme
+
+    @Property(bool, notify=appearanceChanged)
+    def isDarkTheme(self) -> bool:  # noqa: N802
+        """当前主题是否为深色系（墨夜），供 Main.qml 设置 Theme.isDark。"""
+        return _THEMES[self._theme].get("dark") == "1"
+
+    @Property(str, notify=appearanceChanged)
+    def logoSource(self) -> str:  # noqa: N802
+        """当前主题对应的侧边栏 logo 文件名。"""
+        return _THEMES[self._theme]["logo"]
+
+    @Property(str, notify=appearanceChanged)
+    def windowIconFile(self) -> str:  # noqa: N802
+        """当前主题对应的窗口/任务栏图标文件名。"""
+        return _THEMES[self._theme]["ico"]
+
+    @Property(str, notify=appearanceChanged)
+    def trayIconFile(self) -> str:  # noqa: N802
+        """当前主题对应的托盘图标文件名。"""
+        return _THEMES[self._theme]["tray"]
+
+    @Slot(result="QVariantList")
+    def themeList(self) -> list[dict]:  # noqa: N802
+        """设置页主题选择器的选项（key / label / color）。"""
+        return [{"key": k, "label": v["label"], "color": v["accent"]}
+                for k, v in _THEMES.items()]
+
+    @Slot(str, result=bool)
+    def applyTheme(self, theme: str) -> bool:  # noqa: N802
+        """切换品牌主题：即时生效 + 落盘。unknown key 回退晴湖蓝（默认主题）。"""
+        key = theme if theme in _THEMES else DEFAULT_THEME
+        meta = _THEMES[key]
+        self._theme = key
+        self._accent = meta["accent"]
+        self._bg_color = meta["bg"]
+        # 与外观设置共用同一份持久化结构，theme 与 accent/bg 一起存，
+        # 下次启动 loadSettings 回填时不会出现「主题是粉色、强调色还是竹青」。
+        self._facade.update_settings({"appearance": {
+            "theme": key,
+            "accent": self._accent,
+            "bg_color": self._bg_color,
+            "font_size": self._font_size,
+            "opacity": self._opacity,
+        }})
+        self.appearanceChanged.emit()
+        self.settingsSaved.emit(True, f"已切换到「{meta['label']}」主题")
+        return True
+
     @Property(int, notify=appearanceChanged)
     def fontSize(self) -> int:  # noqa: N802
         return self._font_size
@@ -1911,6 +2287,7 @@ class Backend(QObject):
             "accent": self._accent,
             "font_size": self._font_size,
             "opacity": self._opacity,
+            "theme": self._theme,   # 别让旧的外观保存抹掉主题选择
         }})
         self.appearanceChanged.emit()
         self.settingsSaved.emit(True, "外观已应用")
@@ -1924,14 +2301,37 @@ class Backend(QObject):
         parts = []
         parts.append(f"QQ：{len(res['qq'])} 个消息库" if res.get("qq_ok")
                      else "QQ：未找到 nt_msg.db")
-        parts.append(f"微信：{len(res['wechat'])} 个数据目录" if res.get("wechat_ok")
-                     else "微信：未找到 xwechat_files")
+        wx_dbs = res.get("wechat_dbs") or []
+        parts.append(f"微信：{len(wx_dbs)} 个消息库 / {len(res['wechat'])} 个数据目录"
+                     if wx_dbs else
+                     ("微信：找到目录但没有 message_*.db（请填 xwechat_files 根目录）"
+                      if res.get("wechat_ok") else "微信：未找到 xwechat_files"))
         parts.append(f"钉钉：{len(res['dingtalk'])} 个数据目录" if res.get("dingtalk_ok")
                      else "钉钉：未找到 DBFiles/dingtalk.db")
         self._account_info = self._build_account_info()
         self.accountInfoChanged.emit()
         self.refreshPeers()
-        return "；".join(parts)
+        # 「保存并重新识别」必须真的重新解密+扫描：只保存路径的话，用户改完
+        # 微信路径后界面毫无变化（签名缓存已在 facade 里清掉，这里触发一轮）。
+        def job():
+            return self._facade.scan()
+
+        def done(result) -> None:
+            self.refreshPeers()
+            self.loadSettings()
+            self.sourcePathsFinished.emit(True, summary + "；重新识别完成")
+            self.toast.emit("已按新路径重新解密并扫描完成")
+
+        def fail(message: str) -> None:
+            detail = str(message)[:80]
+            self.sourcePathsFinished.emit(False, summary + "；重新识别失败：" + detail)
+            self.toast.emit("已保存路径，但重新解密失败：" + detail)
+
+        parts.append("已开始重新解密并扫描")
+        summary = "；".join(parts)
+        self.sourcePathsStarted.emit(summary)
+        self.run_task(job, on_done=done, on_fail=fail)
+        return summary
 
     @Slot()
     def requestAiDebug(self) -> None:  # noqa: N802
@@ -1946,9 +2346,62 @@ class Backend(QObject):
                                                 (start or "").strip())
         return path.replace("/", "\\") if path else ""
 
+    @Slot(result=str)
+    def chooseAttachment(self) -> str:  # noqa: N802
+        """AI 调试页：选一个附件文件（拖放之外的入口）。"""
+        from PySide6.QtWidgets import QFileDialog
+
+        path, _ = QFileDialog.getOpenFileName(
+            None, "选择附件", "",
+            "支持格式 (*.pdf *.docx *.xlsx *.xlsm *.txt *.md *.csv *.log);;所有文件 (*.*)")
+        return str(path or "").replace("/", "\\")
+
+    @Slot(str, bool)
+    def readAttachment(self, url_or_path: str, summarize: bool) -> None:  # noqa: N802
+        """AI 调试页：解析附件。summarize=False 抽原文，True 走本地 LLM 摘要。
+
+        解析在线程池执行，完成/失败通过 attachmentReady / attachmentFailed
+        回传，避免大 PDF 阻塞 UI。原文不出本机。
+        """
+        raw = str(url_or_path or "").strip()
+        if not raw:
+            self.attachmentFailed.emit("附件路径为空")
+            return
+        path = raw
+        if raw.lower().startswith("file:"):
+            try:
+                from PySide6.QtCore import QUrl
+                path = QUrl(raw).toLocalFile()
+            except Exception:  # noqa: BLE001
+                path = raw
+        name = Path(path).name or "附件"
+
+        from localdigest.media import attachment as att
+
+        def work() -> str:
+            if summarize:
+                return att.file_to_summary(path)
+            return att.extract_text(path)
+
+        def done(text: object) -> None:
+            self.attachmentReady.emit(name, str(text or ""))
+
+        def fail(exc: str) -> None:
+            self.attachmentFailed.emit(f"{name}：{exc}")
+
+        self.run_task(work, on_done=done, on_fail=fail)
+
     @Slot(result="QVariantList")
     def accountOptions(self) -> list:  # noqa: N802
         """设置页三个平台账号下拉的选项（QQ / 微信 / 钉钉）。"""
+        # 路径/账号变化后下拉必须跟着更新：旧实现只读持久化的 known，
+        # 用户改完微信路径不重扫就看不到新账号，只能靠反复点解密试。
+        try:
+            refresh = getattr(self._facade, "accounts", None)
+            if callable(refresh):
+                refresh()
+        except Exception:  # noqa: BLE001 —— 重扫失败仍显示上次的列表
+            pass
         out = []
         for platform in ("qq", "wechat", "dingtalk"):
             items = [{"key": "", "label": "（自动 / 未选择）",
@@ -1956,6 +2409,20 @@ class Backend(QObject):
             for a in self._facade.known_accounts(platform):
                 key = str(a.get("key") or "")
                 label = self._facade.account_label(key)
+                if platform == "wechat":
+                    # 跨机反馈：4~5 个 wxid 看不出哪个是自己登录的账号。
+                    # 在下拉项里直接标出库数与最近消息时间，无需逐个切换试探。
+                    try:
+                        import datetime as _dt
+                        dbs = a.get("message_dbs") or []
+                        bits = [f"{len(dbs)} 个库"]
+                        mt = a.get("mtime")
+                        if mt:
+                            bits.append("最近 " + _dt.datetime.fromtimestamp(
+                                float(mt)).strftime("%m-%d %H:%M"))
+                        label += "（" + "｜".join(bits) + "）"
+                    except Exception:  # noqa: BLE001 —— 只是提示，不能影响选项
+                        pass
                 if not self._facade.account_present(a):
                     label += "（当前未登录）"
                 items.append({
@@ -1978,6 +2445,46 @@ class Backend(QObject):
         self.settingsSaved.emit(True, "提醒设置已保存")
         return True
 
+    def _dedup_items(self) -> list[dict]:  # noqa: N802
+        getter = getattr(self._facade, "dedup_config", lambda: {})
+        return list((getter() or {}).get("exemptions") or [])
+
+    @Slot(str, str, str, result=bool)
+    def addDedupExempt(self, peer: str, sender: str, keyword: str) -> bool:  # noqa: N802
+        """添加「定时通知每天各建一份」白名单；三项至少填一项。
+
+        留空的维度视为通配。设置页填群号（或会话显示名）、发送者昵称与
+        关键词，能精确豁免 Q 群管家这类机器人，而不影响其他消息判重。
+        """
+        item = {
+            "peer": str(peer or "").strip()[:128],
+            "sender": str(sender or "").strip()[:64],
+            "keyword": str(keyword or "").strip()[:200],
+        }
+        if not any(item.values()):
+            self.toast.emit("请至少填写群号、发送者或关键词中的一项")
+            return False
+        items = self._dedup_items()
+        items.append(item)
+        self._facade.update_settings({"dedup": {"exemptions": items}})
+        self._settings["dedup"] = {"exemptions": items}
+        self.settingsLoaded.emit()
+        self.settingsSaved.emit(True, "判重豁免已添加")
+        return True
+
+    @Slot(int, result=bool)
+    def removeDedupExempt(self, index: int) -> bool:  # noqa: N802
+        """按序号删除一条判重豁免。"""
+        items = self._dedup_items()
+        if index < 0 or index >= len(items):
+            return False
+        items.pop(index)
+        self._facade.update_settings({"dedup": {"exemptions": items}})
+        self._settings["dedup"] = {"exemptions": items}
+        self.settingsLoaded.emit()
+        self.settingsSaved.emit(True, "判重豁免已删除")
+        return True
+
     @Slot(int, int, result=bool)
     def saveIntervals(self, scan_interval: int, refresh_interval: int) -> bool:  # noqa: N802
         self._facade.update_settings({"intervals": {
@@ -1990,9 +2497,23 @@ class Backend(QObject):
 
     @Slot(bool)
     def setAutoApprove(self, on: bool) -> None:  # noqa: N802
-        self._facade.update_settings({"llm": {"auto_approve": bool(on)}})
+        # settings.auto_approve() 从顶层读取；必须写顶层键，嵌套在 llm 下会让开关失效。
+        self._facade.update_settings({"auto_approve": bool(on)})
         self._settings["auto_approve"] = bool(on)
         self.settingsSaved.emit(True, "自动审批已" + ("开启" if on else "关闭"))
+
+    @Slot(bool)
+    def setForceAllLlm(self, on: bool) -> None:  # noqa: N802
+        """P4 分类器逃生开关：立即落盘 ml.classifier.force_all_llm，下一轮生效。
+
+        与 setAutoApprove 一样写 settings.json 对应分组；collect 每轮重读配置，
+        无需重启。开启后所有消息跳过分类器，一律送 LLM 判定。
+        """
+        on = bool(on)
+        self._facade.update_settings({"ml": {"classifier": {"force_all_llm": on}}})
+        self._force_all_llm = on
+        self._settings.setdefault("classifier", {})["force_all_llm"] = on
+        self.settingsSaved.emit(True, "全量 LLM 判定已" + ("开启" if on else "关闭"))
 
     @Slot(bool)
     def setMediaOcr(self, on: bool) -> None:  # noqa: N802
@@ -2000,6 +2521,17 @@ class Backend(QObject):
         self._facade.update_settings({"media": {"ocr_enabled": bool(on)}})
         self._settings.setdefault("media", {})["ocr_enabled"] = bool(on)
         self.settingsSaved.emit(True, "图片 OCR 已" + ("开启" if on else "关闭"))
+
+    @Slot(bool)
+    def setWechatMedia(self, on: bool) -> None:  # noqa: N802
+        """微信图片扫描 + 按需解密 OCR 开关；立即落盘，下一轮采集生效。
+
+        微信 4.x 图片是加密 .dat，默认关闭避免后台开销；开启后只在扫描到
+        新图片消息时按 md5 解密单张并复用已有 OCR，不预抓、不常驻新模型。
+        """
+        self._facade.update_settings({"media": {"wechat_media_enabled": bool(on)}})
+        self._settings.setdefault("media", {})["wechat_media_enabled"] = bool(on)
+        self.settingsSaved.emit(True, "微信图片识别已" + ("开启" if on else "关闭"))
 
     @Slot(bool)
     def setMediaAsr(self, on: bool) -> None:  # noqa: N802
@@ -2109,10 +2641,18 @@ class Backend(QObject):
     @Slot()
     def clearCollected(self) -> None:  # noqa: N802
         result = self._facade.reset_collected() or {}
-        removed = int(result.get("removed") or 0) if isinstance(result, dict) else 0
+        # settings.reset_collected() 返回 agent_todos_deleted / processed_cleared，
+        # 旧代码读 "removed" 导致 toast 永远显示 0 条。
+        if isinstance(result, dict):
+            removed = int(result.get("agent_todos_deleted") or 0)
+            cleared = bool(result.get("processed_cleared"))
+        else:
+            removed, cleared = 0, False
         self.dataResetFinished.emit(removed)
         self.refreshTodos()
-        self.toast.emit(f"已清空 {removed} 条已生成数据")
+        self.toast.emit(
+            f"已清空 {removed} 条已生成数据" if cleared else "清空数据未完成"
+        )
 
     @Slot()
     def dedupeTodos(self) -> None:  # noqa: N802
@@ -2124,6 +2664,9 @@ class Backend(QObject):
     def testLlm(self, kind: str, ollama_endpoint: str, ollama_model: str,  # noqa: N802
                 openai_endpoint: str, openai_model: str, openai_key: str) -> None:
         """用表单当前值测试连接（不要求先保存），线程池里跑。"""
+        from localdigest import secret_store
+        if (openai_key or "").strip() == secret_store.MASKED:
+            openai_key = secret_store.load_api_key()
 
         def job():
             try:
@@ -2150,18 +2693,54 @@ class Backend(QObject):
         self.pushTestFinished.emit(msg)
         return msg
 
-    @Slot(str, str, str, str, str, result=bool)
+    @Slot(str, str, str, str, str, bool, int, bool, result=bool)
     def savePush(self, wxpusher: str, serverchan: str, pushplus: str,  # noqa: N802
-                 quiet_start: str, quiet_end: str) -> bool:
+                 quiet_start: str, quiet_end: str, deadline_enabled: bool,
+                 lead_minutes: int, on_change_enabled: bool) -> bool:
         self._facade.update_settings({"push": {
             "wxpusher_token": (wxpusher or "").strip(),
             "serverchan_key": (serverchan or "").strip(),
             "pushplus_token": (pushplus or "").strip(),
             "quiet_start": (quiet_start or "").strip(),
             "quiet_end": (quiet_end or "").strip(),
+            "deadline_enabled": bool(deadline_enabled),
+            "lead_minutes": max(1, min(1440, int(lead_minutes or 60))),
+            "on_change_enabled": bool(on_change_enabled),
         }})
         self._settings["push"] = dict(self._facade.push_config() or {})
         self.settingsSaved.emit(True, "推送设置已保存")
+        return True
+
+    @Slot(str, bool, str, str, str, str, bool, bool, int, result=bool)
+    def saveSync(self, mode: str, enabled: bool, url: str, user: str,  # noqa: N802
+                 password: str, event_url: str, downlink: bool,
+                 uplink: bool, interval: int) -> bool:
+        """保存手机日历同步设置（连接模式 caldav/url/ics/off）。
+
+        ``uplink``（手机→电脑回写）默认关——用户明确不要回滚：手机删日程
+        不写回电脑，下轮下行会把 VEVENT 重新推送（复活）。
+        """
+        mode = str(mode or "caldav").strip().lower()
+        if mode not in ("caldav", "url", "ics", "off"):
+            mode = "caldav"
+        self._facade.update_settings({"sync": {
+            "mode": mode,
+            "caldav_enabled": bool(enabled),
+            "caldav_url": (url or "").strip(),
+            "caldav_user": (user or "").strip(),
+            "caldav_password": password or "",
+            "event_url": (event_url or "").strip(),
+            "caldav_downlink": bool(downlink),
+            "uplink": bool(uplink),
+            "poll_interval": max(10, min(600, int(interval or 30))),
+        }})
+        self._settings["sync"] = dict(
+            getattr(self._facade, "sync_config", lambda: {})() or {})
+        hint = {
+            "caldav": "（重启后生效）", "url": "（URL 订阅即时可用）",
+            "ics": "（请用导出按钮生成文件）", "off": "",
+        }.get(mode, "")
+        self.settingsSaved.emit(True, f"手机日历设置已保存{hint}")
         return True
 
     @Slot(str, str, str, str, str, str, result=bool)
@@ -2173,8 +2752,12 @@ class Backend(QObject):
             "ollama_model": (ollama_model or "").strip(),
             "openai_endpoint": (openai_endpoint or "").strip(),
             "openai_model": (openai_model or "").strip(),
-            "openai_api_key": (openai_key or "").strip(),
         }})
+        # Key 不进 settings.json：真实值写 DPAPI；掩码占位符表示「未修改」。
+        from localdigest import secret_store
+        key = (openai_key or "").strip()
+        if key and key != secret_store.MASKED:
+            secret_store.save_api_key(key)
         self._settings["llm"] = dict(self._facade.llm_config() or {})
         self.settingsSaved.emit(True, "AI 配置已保存")
         return True
@@ -2342,6 +2925,11 @@ class Backend(QObject):
     def analysisReady(self) -> int:  # noqa: N802
         return len(self._ai_analysis)
 
+    @Slot()
+    def refreshUsage(self) -> None:  # noqa: N802
+        """刷新 token 快照（供窗口定时器轮询后台扫描的累计消耗）。"""
+        self._note_usage()
+
     def _note_usage(self) -> None:
         """记录最近一次模型的 token 用量（后端不返回时也是空 dict）。"""
         usage: dict = {}
@@ -2355,6 +2943,12 @@ class Backend(QObject):
         if usage.get("calls"):
             self._ai_calls += int(usage["calls"])
             self._ai_total_tokens += int(usage.get("total_tokens") or 0)
+        # 进程台账（本地 / 网络 API 分开）供界面显示累计花费
+        try:
+            from localdigest.llm.backends import usage_ledger
+            self._usage_ledger = usage_ledger()
+        except Exception:  # noqa: BLE001
+            self._usage_ledger = {}
         self.aiUsageChanged.emit()
 
     @Property(str, notify=aiUsageChanged)
@@ -2373,6 +2967,28 @@ class Backend(QObject):
         if self._ai_calls <= 0:
             return ""
         return f"累计 {self._ai_calls} 次调用 · {self._ai_total_tokens} tokens"
+
+    @Property(str, notify=aiUsageChanged)
+    def aiUsageLedgerText(self) -> str:  # noqa: N802
+        """按层展示进程累计 token：本地 Ollama 与网络 API 分开。
+
+        后台扫描的 token 也进这份台账（后端每次调用都累加）；窗口定时器调用
+        refreshUsage() 把快照同步过来，因此这里能看到手动分析之外的消耗。
+        即使尚未发生任何调用也返回 0 次占位，保证界面上始终有一行可读数字。
+        """
+        ledger = getattr(self, "_usage_ledger", None) or {}
+        parts: list[str] = []
+        for layer, label in (("local", "本地模型"), ("api", "网络API")):
+            u = ledger.get(layer) or {}
+            calls = int(u.get("calls") or 0)
+            tok = int(u.get("total_tokens") or 0)
+            if calls and u.get("reported"):
+                parts.append(f"{label} {calls}次/{tok}tok")
+            elif calls:
+                parts.append(f"{label} {calls}次(无用量)")
+            else:
+                parts.append(f"{label} 0次")
+        return " · ".join(parts)
 
     @Slot(str, str, result=str)
     def sendAnalysisToReview(self, group: str, sender: str) -> str:  # noqa: N802
@@ -2556,6 +3172,13 @@ class Backend(QObject):
         self._calendar_day_model.set_rows(rows)
 
     # ---------------------------------------------------------- 会话 / 监听
+    def _update_monitor_scope(self, peers, monitored) -> None:
+        """缓存首启空态；getter 不读配置，避免 effective_peers 的迁移副作用。"""
+        empty = (not peers) or (not monitored)
+        if empty != self._monitor_scope_empty:
+            self._monitor_scope_empty = empty
+            self.monitorScopeChanged.emit()
+
     @Slot()
     def refreshPeers(self) -> None:  # noqa: N802
         peers = self._facade.list_peers()
@@ -2569,7 +3192,22 @@ class Backend(QObject):
             identities = self._facade.peer_identities() or {}
         except (AttributeError, Exception):  # 兼容未提供该接口的 fake facade
             identities = {}
-        self._peers.set_peers(peers, self._facade.monitor_peers(), ranges, identities)
+        monitored = self._facade.monitor_peers()
+        # 即使下面的模型签名去重命中，也要刷新首启引导状态。
+        self._update_monitor_scope(peers, monitored)
+        # 内容签名去重：切页/重复刷新时若会话与配置都没变，跳过 set_peers。
+        # beginResetModel 会重建全部 ListView 委托，是切页卡顿的另一半来源。
+        sig = json.dumps({
+            "peers": [[p.get("peer"), p.get("name"), p.get("kind"),
+                       p.get("source")] for p in peers],
+            "monitored": sorted(str(x) for x in (monitored or ())),
+            "ranges": ranges,
+            "identities": identities,
+        }, sort_keys=True, default=str, ensure_ascii=False)
+        if sig == self._peers_sig:
+            return
+        self._peers_sig = sig
+        self._peers.set_peers(peers, monitored, ranges, identities)
         self.peersChanged.emit()
 
     @Slot(int)
@@ -2601,6 +3239,7 @@ class Backend(QObject):
         self._facade.save_monitor_peers(keys, self._facade.monitor_start_time())
         self._persist_peer_ranges()
         self._persist_peer_identities()
+        self.refreshPeers()  # 保存后立刻刷新首启引导状态
         self.toast.emit(f"监听范围已保存（{len(keys)} 个会话）")
         return True
 
@@ -2628,6 +3267,7 @@ class Backend(QObject):
         self._facade.set_active_account(platform, key or None)
         self.refreshTodos()
         self.refreshApprovals()
+        self.refreshPeers()  # 换号后会话/监听范围随之变化
 
     @Slot()
     def decryptCurrentAccount(self) -> None:  # noqa: N802
@@ -2711,35 +3351,55 @@ class Backend(QObject):
     @Slot()
     def refreshRunlog(self) -> None:  # noqa: N802
         """首次取尾部若干行；之后按游标只追加新增行。"""
+        tail_struct = getattr(self._facade, "runlog_tail_struct", None)
+        since_struct = getattr(self._facade, "runlog_since_struct", None)
         if not self._runlog_primed:
-            lines = self._facade.runlog_tail(300)
+            lines = tail_struct(300) if tail_struct else self._facade.runlog_tail(300)
             self._runlog.set_lines(self._filter_runlog(lines))
             self._runlog_seq = int(self._facade.runlog_seq() or 0)
             self._runlog_primed = True
             return
-        lines, seq = self._facade.runlog_since(self._runlog_seq)
+        if since_struct:
+            lines, seq = since_struct(self._runlog_seq)
+        else:
+            lines, seq = self._facade.runlog_since(self._runlog_seq)
         self._runlog_seq = int(seq)
+        # 暂停只冻结展示，游标照常推进；恢复时不会补一堆历史行。
+        if self._runlog_paused:
+            return
         self._runlog.append_lines(self._filter_runlog(lines))
 
-    def _filter_runlog(self, lines) -> list[str]:
-        out: list[str] = []
+    def _filter_runlog(self, lines) -> list:
+        out: list = []
         wanted_level = self._runlog_level
+        wanted_layer = self._runlog_layer
         needle = self._runlog_search.strip().lower()
-        for line in lines:
-            text = str(line)
+        for item in lines:
+            structured = isinstance(item, dict)
+            text = item.get("line", "") if structured else str(item)
+            level = item.get("level", "") if structured else ""
+            layer = item.get("layer", "") if structured else ""
             if self._runlog_only_errors and "[WARN]" not in text and "[ERROR]" not in text:
                 continue
-            if wanted_level and f"[{wanted_level}]" not in text:
+            if wanted_level and (f"[{wanted_level}]" not in text
+                                 or (level and level != wanted_level)):
                 continue
+            if wanted_layer:
+                actual = layer or parse_runlog_fields(text)["layer"]
+                if actual != wanted_layer:
+                    continue
             if needle and needle not in text.lower():
                 continue
-            out.append(text)
+            out.append(item)
         return out
 
     def _reload_runlog(self) -> None:
         """按当前筛选重新取尾部，并同步游标，后续仍走增量。"""
-        active = self._runlog_only_errors or self._runlog_level or self._runlog_search
-        lines = self._facade.runlog_tail(3000 if active else 300)
+        active = (self._runlog_only_errors or self._runlog_level
+                  or self._runlog_layer or self._runlog_search)
+        tail_struct = getattr(self._facade, "runlog_tail_struct", None)
+        lines = tail_struct(3000 if active else 300) if tail_struct \
+            else self._facade.runlog_tail(3000 if active else 300)
         self._runlog.set_lines(self._filter_runlog(lines))
         self._runlog_seq = int(self._facade.runlog_seq() or 0)
         self._runlog_primed = True
@@ -2788,6 +3448,20 @@ class Backend(QObject):
         self.runlogLevelChanged.emit()
         self._reload_runlog()
 
+    @Property(str, notify=runlogLayerChanged)
+    def runlogLayer(self) -> str:  # noqa: N802
+        return self._runlog_layer
+
+    @Slot(str)
+    def setRunlogLayer(self, layer: str) -> None:  # noqa: N802
+        """按处理层级过滤；空串 = 全部层级。"""
+        value = (layer or "").strip()
+        if value == self._runlog_layer:
+            return
+        self._runlog_layer = value
+        self.runlogLayerChanged.emit()
+        self._reload_runlog()
+
     @Slot(result=str)
     def runlogText(self) -> str:  # noqa: N802
         """当前可见日志的整行文本（复制全部）。"""
@@ -2796,6 +3470,47 @@ class Backend(QObject):
     @Slot()
     def clearRunlog(self) -> None:  # noqa: N802
         self._runlog.clear()
+
+    @Property(bool, notify=runlogPausedChanged)
+    def runlogPaused(self) -> bool:  # noqa: N802
+        """暂停只冻结日志页展示，后台游标仍推进，恢复时不会补旧行。"""
+        return self._runlog_paused
+
+    @Slot(bool)
+    def setRunlogPaused(self, paused: bool) -> None:  # noqa: N802
+        value = bool(paused)
+        if value == self._runlog_paused:
+            return
+        self._runlog_paused = value
+        self.runlogPausedChanged.emit()
+
+    @Slot(str, result=bool)
+    def exportRunlog(self, path: str) -> bool:  # noqa: N802
+        """把当前可见（含筛选）日志导出为 UTF-8 文本。"""
+        try:
+            from PySide6.QtCore import QUrl
+            local = QUrl(str(path or "")).toLocalFile() or str(path or "")
+            if not local:
+                return False
+            target = Path(local)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(self._runlog.text(), encoding="utf-8")
+            self.toast.emit(f"日志已导出：{target.name}")
+            return True
+        except Exception as e:  # noqa: BLE001
+            self.toast.emit(f"日志导出失败：{type(e).__name__}: {e}")
+            return False
+
+    @Slot()
+    def openLogDir(self) -> None:  # noqa: N802
+        """在系统文件管理器中打开日志目录。"""
+        try:
+            from PySide6.QtCore import QUrl
+            from PySide6.QtGui import QDesktopServices
+            logdir = str(self._facade.runlog_dir())
+            QDesktopServices.openUrl(QUrl.fromLocalFile(logdir))
+        except Exception as e:  # noqa: BLE001
+            self.toast.emit(f"打开日志目录失败：{type(e).__name__}: {e}")
 
     # ---------------------------------------------------------- 其它动作
     @Slot()
@@ -2814,6 +3529,78 @@ class Backend(QObject):
         from PySide6.QtGui import QDesktopServices
 
         QDesktopServices.openUrl(QUrl(self.subscription_url))
+
+    @Slot(str)
+    def openUrl(self, url: str) -> None:  # noqa: N802
+        """在默认浏览器打开待办里的报名/详情链接。只放行 http(s)，防恶意协议。"""
+        from PySide6.QtCore import QUrl
+        from PySide6.QtGui import QDesktopServices
+
+        value = str(url or "").strip()
+        if not value.lower().startswith(("http://", "https://")):
+            self.toast.emit("链接协议不受支持（仅允许 http/https）")
+            return
+        QDesktopServices.openUrl(QUrl(value, QUrl.TolerantMode))
+
+    @Slot(result=bool)
+    def exportCalendarIcs(self) -> bool:  # noqa: N802
+        """导出全部待办为 .ics 到下载目录，供手机本地 ICS 导入。"""
+        from pathlib import Path
+
+        from localdigest.todos import ics, store_sync
+        try:
+            todos = store_sync.get_todos(view="all", limit=1000)
+            body = ics.build_ics(todos).encode("utf-8")
+            out = Path.home() / "Downloads" / "localdigest_todos.ics"
+            out.parent.mkdir(parents=True, exist_ok=True)
+            out.write_bytes(body)  # bytes 写入，避免 Windows 下的 \r\r\n
+            self.toast.emit(f"已导出到 {out}")
+            return True
+        except Exception as exc:  # noqa: BLE001
+            self.toast.emit(f"导出失败：{exc}")
+            return False
+
+    @Slot(result=str)
+    def calendarInfo(self) -> str:  # noqa: N802
+        """返回手机日历连接串（JSON）：两种订阅地址 + CalDAV 根地址 + 凭据。
+
+        QML 直接用 JSON.parse 取字段。密码只在自定义组件里掩码显示，
+        复制到剪贴板的连接串不含密码（避免敏感信息落到剪贴板历史）。
+        """
+        import json
+        from localdigest import settings
+        cfg = settings.get_sync_config()
+        return json.dumps({
+            "mode": cfg["mode"],
+            "subscription_url": self._facade.subscription_url(),
+            "caldav_root": (cfg["event_url"] or cfg["caldav_url"] or "").rstrip("/"),
+            "event_url": cfg["event_url"],
+            "user": cfg["caldav_user"],
+            "has_password": bool(cfg["caldav_password"]),
+        }, ensure_ascii=False)
+
+    @Slot(str, result=str)
+    def testCalendarConnection(self, url: str) -> str:  # noqa: N802
+        """测试 CalDAV 集合可达性：PROPFIND Depth:0，返回可读中文结果。"""
+        from localdigest import settings as settings_mod
+        from localdigest.sync.caldav_client import CaldavClient
+
+        cfg = settings_mod.get_sync_config()
+        value = str(url or cfg.get("event_url") or cfg.get("caldav_url") or "").strip()
+        if not value:
+            return "未填写 CalDAV 地址"
+        cli = CaldavClient(value, cfg.get("caldav_user", ""),
+                           cfg.get("caldav_password", ""))
+        try:
+            if not cli.probe():
+                return "连接失败：鉴权不通过或集合不存在"
+            count = len(cli.list_items())
+        except Exception as exc:  # noqa: BLE001
+            return f"连接失败：{exc}"
+        if count == 0:
+            return ("连接成功：集合可访问，但当前有 0 条日程。"
+                    "请确认「电脑→手机同步（下行）」已开启并重启程序后等待一轮同步。")
+        return f"连接成功：集合可访问，已有 {count} 条日程"
 
     @Slot(str, result=bool)
     def copyText(self, text: str) -> bool:  # noqa: N802

@@ -150,3 +150,69 @@ def find_media(md5: str, kind: str = "image") -> Path | None:
     if kind == "audio":
         return locate_audio(md5)
     return None
+
+
+def _file_name_roots() -> list[Path]:
+    """QQ FileRecv 下载目录 + 微信 msg/file 缓存目录（按文件名兜底用）。"""
+    roots: list[Path] = []
+    tf = Path.home() / "Documents" / "Tencent Files"
+    if tf.is_dir():
+        try:
+            for account in tf.iterdir():
+                roots.append(account / "nt_qq" / "FileRecv")
+                roots.append(account / "FileRecv")
+        except OSError:
+            pass
+    wx = Path.home() / "Documents" / "xwechat_files"
+    if wx.is_dir():
+        try:
+            for account in wx.iterdir():
+                roots.append(account / "msg" / "file")
+        except OSError:
+            pass
+    return roots
+
+
+def find_file_by_name(name: str, roots: list[Path] | None = None) -> Path | None:
+    """按原始文件名定位附件（md5 定位失败时的兜底）。
+
+    覆盖两类真实落盘点：
+    - QQ 接收的文件：只有点「下载」后才落盘，默认在
+      ``Tencent Files/<QQ号>/nt_qq/FileRecv/``（或旧版 ``<QQ号>/FileRecv/``），
+      按原始文件名存储，与 nt_data/File 的 md5 布局无关。
+    - 微信 4.x 文件：明文存在
+      ``xwechat_files/<wxid>/msg/file/<年-月>/<URL编码文件名>``，
+      消息（appmsg type=6）里没有可用 md5，只能按名定位。
+
+    同名文件可能命中旧文件（启发式兜底），调用方应把风险写进日志。
+    ``roots`` 供测试注入目录。
+    """
+    name = (name or "").strip()
+    if not name:
+        return None
+    from urllib.parse import quote
+
+    candidates = [name, quote(name)]
+    if roots is None:
+        roots = _file_name_roots()
+    best: tuple[float, Path] | None = None
+    for root in roots:
+        if not root.is_dir():
+            continue
+        for cand in candidates:
+            # 目录一层年月分片；同名旧文件可能散落多个月份目录 → 取 mtime 最新
+            patterns = [f"*/{cand}", cand]
+            for pattern in patterns:
+                try:
+                    for p in root.glob(pattern):
+                        if not p.is_file() or p.name.endswith(".tmp"):
+                            continue
+                        try:
+                            mtime = p.stat().st_mtime
+                        except OSError:
+                            continue
+                        if best is None or mtime > best[0]:
+                            best = (mtime, p)
+                except OSError:
+                    continue
+    return best[1] if best else None

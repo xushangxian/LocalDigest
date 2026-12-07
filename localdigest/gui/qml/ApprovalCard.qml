@@ -30,9 +30,14 @@ Item {
     required property string identitySnapshot
     required property string nameListText
     required property string nameListTone
+    required property string hitSourceText
+    required property string hitSourceTone
+    required property string hitEvidenceText
+    required property string changeType
     property var bridge
     property bool animate: true
     property bool selected: false
+    property bool expanded: false
 
     signal rowSelected(int row)
     signal approveRequested(int row, string title)
@@ -159,6 +164,16 @@ Item {
                 text: card.nameListText
                 tone: card.nameListTone !== "" ? card.nameListTone : "neutral"
             }
+            AppBadge {
+                visible: card.hitSourceText !== ""
+                text: card.hitSourceText
+                tone: card.hitSourceTone !== "" ? card.hitSourceTone : "neutral"
+            }
+            AppBadge {
+                visible: card.changeType === "modification"
+                text: "修改"
+                tone: "warning"
+            }
             Text {
                 text: card.dueText !== "" ? ("截止 " + card.dueText) : "无截止时间"
                 color: Theme.muted
@@ -170,16 +185,25 @@ Item {
         }
 
         Text {
+            id: previewText
             width: parent.width
+            // 列表卡片默认 2 行；长通知点一下展开全文，避免「原文显示不全」。
             text: (card.sender ? card.sender + "：" : "") + card.content
+                  + (card.content.length <= 60 ? "" : card.expanded ? "  （点击收起）" : "  …（点击展开）")
             color: Theme.muted
             font.family: Theme.fontFamily
             font.pixelSize: Theme.fontSizeAux
             lineHeight: Theme.lineHeightNormal
             wrapMode: Text.WordWrap
-            maximumLineCount: 2
-            elide: Text.ElideRight
+            maximumLineCount: card.expanded ? 0 : 2
+            elide: card.expanded ? Text.ElideNone : Text.ElideRight
             textFormat: Text.PlainText
+            MouseArea {
+                anchors.fill: parent
+                enabled: card.content.length > 60
+                cursorShape: Qt.PointingHandCursor
+                onClicked: function(mouse) { card.expanded = !card.expanded; mouse.accepted = true }
+            }
         }
 
         Text {

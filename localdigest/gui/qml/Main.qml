@@ -26,10 +26,15 @@ Item {
     // 窗口宽度不足时自动进入图标模式，避免主内容被挤压。
     readonly property bool sidebarCollapsed: width < 900
 
+    // 审批待办数 → 侧边栏角标（展开显数字、收起显红点）。
+    // QML 只读取 bridge.pendingCount；刷新由 Python 侧窗口定时器与各页触发。
+    property int approvalCount: root.bridge ? root.bridge.pendingCount : 0
+
     readonly property var navItems: [
         { key: "todos", label: "待办", icon: "list" },
         { key: "calendar", label: "日历", icon: "calendar" },
-        { key: "approval", label: "审批", icon: "approval" },
+        { key: "approval", label: "审批", icon: "approval",
+          badge: root.approvalCount > 0 ? String(root.approvalCount) : "" },
         { key: "ai", label: "AI 调试", icon: "ai" },
         { key: "runlog", label: "运行日志", icon: "terminal" },
         { key: "settings", label: "设置", icon: "settings" }
@@ -63,14 +68,65 @@ Item {
         }
     }
 
-    // 外观设置 → Theme 单例（属性可写，只能从 QML 侧改）
-    function applyTheme() {
+    // 首帧不播放过渡动画，避免启动时闪一下幕布。
+    property bool themeReady: false
+
+    // 主题切换过渡幕布：先用「新主题底色」遮住旧界面，换色完成后再淡出。
+    // 深色（墨夜）与浅色之间切换时，几十个 Theme 绑定会在同一帧重算，
+    // 直接跳变会有明显卡顿感；用幕布把这一帧藏起来，观感是平滑的渐变。
+    Rectangle {
+        id: themeVeil
+        anchors.fill: panel
+        z: 120
+        color: Theme.panelBg
+        opacity: 0
+        visible: opacity > 0.001
+        enabled: false   // 纯视觉层，不拦截鼠标
+    }
+
+    SequentialAnimation {
+        id: themeTransition
+        NumberAnimation {
+            target: themeVeil; property: "opacity"
+            from: 0; to: 1; duration: 130
+            easing.type: Easing.OutCubic
+        }
+        ScriptAction { script: root.applyThemeNow() }
+        NumberAnimation {
+            target: themeVeil; property: "opacity"
+            from: 1; to: 0; duration: 210
+            easing.type: Easing.InCubic
+        }
+    }
+
+    // 真正把外观值写进 Theme 单例（属性可写，只能从 QML 侧改）
+    function applyThemeNow() {
         if (!root.bridge) return
+        // 主题名先写：Theme.palette 是它的依赖属性，brand/accentSoft/surface
+        // 等未赋值属性会随主题自动重算。注意下面的 accent/panelBg 赋值会
+        // 打断各自的绑定，所以每次 applyTheme 都必须为当前主题重算并重新赋值。
+        Theme.themeName = root.bridge.themeName
+        // 墨夜是深色主题：isDark 必须先写，brand/accentSoft 等绑定色板才会切到深色
+        Theme.isDark = root.bridge.isDarkTheme === true
         Theme.accent = root.bridge.accentColor
         Theme.accentHover = Qt.darker(root.bridge.accentColor, 1.12)
         Theme.accentPressed = Qt.darker(root.bridge.accentColor, 1.25)
         Theme.panelBg = root.bridge.bgColor
         Theme.fontSize = root.bridge.fontSize
+    }
+
+    // 外观设置 → Theme 单例。主题切换走过渡；字号/自定义色等即时变化直接应用。
+    function applyTheme() {
+        if (!root.bridge) return
+        if (!themeReady || Theme.themeName === root.bridge.themeName) {
+            applyThemeNow()
+            themeReady = true
+            return
+        }
+        // 幕布用新主题底色，遮挡住换色那一帧。
+        themeVeil.color = root.bridge.bgColor
+        if (themeTransition.running) themeTransition.stop()
+        themeTransition.restart()
     }
 
     Connections {
@@ -97,15 +153,22 @@ Item {
         onActivated: root.focusCurrentSearch()
     }
 
+    // 页面改为 Loader 懒加载：itemAt 拿到的是 Loader，真正页面在 .item。
+    function pageItem(index) {
+        var loader = pageStack.itemAt(index)
+        return loader && loader.item ? loader.item : null
+    }
+
     function requestNewTask() {
         root.selectPage(0)
         Qt.callLater(function () {
-            if (todosView) todosView.openNewTask()
+            var page = root.pageItem(0)
+            if (page && typeof page.openNewTask === "function") page.openNewTask()
         })
     }
 
     function focusCurrentSearch() {
-        var page = pageStack.itemAt(pageStack.currentIndex)
+        var page = root.pageItem(pageStack.currentIndex)
         if (page && typeof page.focusSearch === "function") page.focusSearch()
     }
 
@@ -335,12 +398,52 @@ Item {
                             easing.type: Easing.OutCubic
                         }
 
-                        TodosView { id: todosView; bridge: root.bridge }
+                        // 后台常驻降载：只实例化当前页，其余页在切到时才创建。
+                        // StackLayout 仍保留 6 个 item，外部按 count/currentIndex 探测不变。
+                        Loader { active: root.currentPage === 0; sourceComponent: todosComponent }
+                        Loader { active: root.currentPage === 1; sourceComponent: calendarComponent }
+                        Loader { active: root.currentPage === 2; sourceComponent: approvalComponent }
+                        Loader { active: root.currentPage === 3; sourceComponent: aiComponent }
+                        Loader { active: root.currentPage === 4; sourceComponent: runlogComponent }
+                        Loader { active: root.currentPage === 5; sourceComponent: settingsComponent }
+                    }
+
+                    Component {
+                        id: todosComponent
+                        TodosView {
+                            bridge: root.bridge
+                            onOpenMonitorSettings: {
+                                root.selectPage(5)
+                                Qt.callLater(function () {
+                                    var page = root.pageItem(5)
+                                    if (page && typeof page.selectSettingsSection === "function")
+                                        page.selectSettingsSection(1)
+                                })
+                            }
+                        }
+                    }
+                    Component {
+                        id: calendarComponent
                         CalendarView { bridge: root.bridge }
+                    }
+                    Component {
+                        id: approvalComponent
                         ApprovalView { bridge: root.bridge }
+                    }
+                    Component {
+                        id: aiComponent
                         AIDebugView { bridge: root.bridge }
+                    }
+                    Component {
+                        id: runlogComponent
                         RunlogView { bridge: root.bridge }
-                        SettingsView { bridge: root.bridge }
+                    }
+                    Component {
+                        id: settingsComponent
+                        SettingsView {
+                            bridge: root.bridge
+                            onOpenAiDebugRequested: root.selectPage(3)
+                        }
                     }
                 }
             }

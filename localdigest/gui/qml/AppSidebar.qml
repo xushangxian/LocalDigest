@@ -13,7 +13,8 @@ Item {
     property var model: []
     property string currentKey: ""
     property string title: "LocalDigest"
-    property string subtitle: "本地聊天摘要助手"
+    // 品牌语言（手册 Voice / Privacy）：点出「小安鱼篓」与本机私密。
+    property string subtitle: "小安鱼篓 · 消息不出本机"
     property bool backgroundVisible: false
     property bool collapsed: false
     property bool showBrand: true
@@ -86,7 +87,8 @@ Item {
                 x: sidebar.collapsed ? (parent.width - width) / 2 : Theme.spacingMd
                 Image {
                     anchors.fill: parent
-                    source: "logo.png"
+                    // 随主题切换 logo（bamboo/pink/ink/blue 各一套配色）
+                    source: Theme.logoSource
                     fillMode: Image.PreserveAspectFit
                     mipmap: true
                     smooth: true

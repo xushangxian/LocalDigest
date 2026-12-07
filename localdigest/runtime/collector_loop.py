@@ -116,7 +116,10 @@ def build_pipeline_ports(backend=None):
 
     # 任一平台明文库存在就用真实数据源（不能只看 QQ：钉钉/微信单独解密时也要能扫）
     if path.exists() or has_wx or has_dt:
-        source = QQWechatSource(path, wdir if has_wx else None,
+        # QQ 未解密时传 None，避免任何路径误开不存在的 mode=ro 库；
+        # 微信/钉钉各自也被 adapters 守卫，缺失同理。
+        source = QQWechatSource(path if path.is_file() else None,
+                                wdir if has_wx else None,
                                 dt_plain if has_dt else None)
     else:
         source = EmptySource()
@@ -168,6 +171,7 @@ def _log_media_switches(media_config: dict) -> None:
         + "　语音转写=" + _flag(asr_on, av.get("asr", False))
         + "　附件摘要=" + _flag(att_on, av.get("attachment", False))
         + (f"（ASR 模型={media_config.get('asr_model_size') or 'small'}）" if asr_on else "")
+        + "　缓存未命中=" + ("降级送判定" if media_config.get("miss_fallback", True) else "严格重试")
     )
     # 开关开了但依赖缺失 —— 明确告知用户「开了也没效果」，避免误以为程序坏了
     for name, on, ready in (("图片OCR", ocr_on, av.get("ocr", False)),
@@ -185,8 +189,40 @@ def ensure_todo_schema(data_dir: str | Path | None = None) -> None:
     conn = sqlite3.connect(Path(data_dir or config.data_dir) / "digest.sqlite3")
     try:
         ensure_schema_sync(conn)
+        # P1 影子表：老库自动补齐，失败只告警不影响采集
+        from localdigest import shadow
+        shadow.ensure_schema(conn)
     finally:
         conn.close()
+
+
+def _log_token_summary(before: dict | None) -> None:
+    """把本轮 token 消耗写进主日志（本地 / 网络 API 分开）。
+
+    逐次明细已在 analysis.log 的 ``[LLM-CALL]`` 行；这里给一个每轮可读的
+    「本轮新增 + 进程累计」摘要，网络 API 的花费一眼可见。
+    """
+    try:
+        from localdigest.llm.backends import usage_ledger
+        now = usage_ledger()
+    except Exception:  # noqa: BLE001
+        return
+
+    def _fmt(layer: str, label: str) -> str:
+        cur = now.get(layer) or {}
+        if before is None:
+            calls, tok = int(cur.get("calls") or 0), int(cur.get("total_tokens") or 0)
+        else:
+            b = (before.get(layer) or {})
+            calls = int(cur.get("calls") or 0) - int(b.get("calls") or 0)
+            tok = int(cur.get("total_tokens") or 0) - int(b.get("total_tokens") or 0)
+        total_calls, total_tok = int(cur.get("calls") or 0), int(cur.get("total_tokens") or 0)
+        if not cur.get("reported") and not total_calls:
+            return f"{label}：未调用"
+        return (f"{label}：本轮 +{calls} 次 / +{tok} tokens，"
+                f"累计 {total_calls} 次 / {total_tok} tokens")
+
+    runlog.log("Token 消耗｜" + _fmt("local", "本地模型") + "｜" + _fmt("api", "网络API"))
 
 
 def run_round(backend=None, *, lock: CollectorLock = COLLECT_LOCK) -> CollectResult:
@@ -205,6 +241,21 @@ def _run_round_unlocked(backend=None) -> CollectResult:
                ("自定义（AI 调试页保存）" if settings.get_ai_debug_prompt() != "" else "内置"))
 
     ports = build_pipeline_ports(backend)
+    # 明确告知本轮「送哪一层」：本地 Ollama / 网络 API / 测试。
+    # 之前只有「开始一轮扫描」，跨机排障只能靠 UnsupportedProtocol 反推。
+    try:
+        from localdigest.llm.backends import usage_ledger
+        _judge = ports.get("judge")
+        _be = getattr(_judge, "backend", None)
+        _layer = getattr(_be, "layer_label", None)
+        _kind = getattr(_be, "kind", None)
+        _model = getattr(_be, "model", "")
+        if _layer:
+            runlog.log(f"判定后端层：{_layer}（{_kind} · 模型={_model or '-'}）")
+        # 本轮开始时把台账里的调用数记下来，结束时算差值写「本轮新增」。
+        _ledger_before = usage_ledger()
+    except Exception:  # noqa: BLE001
+        _ledger_before = None
     qq_path = ports.pop("qq_plain_exists")
     peers = settings.get_effective_monitor_peers()
     # 把本轮实际生效的起始时间写进日志：用户设置「只看某时间之后」却看到老消息时，
@@ -222,6 +273,9 @@ def _run_round_unlocked(backend=None) -> CollectResult:
     batch_cfg = settings.get_batch_config()
     runlog.log("消息合并判定：" + ("开启" if batch_cfg["batch_enabled"] else "关闭（逐条）")
                + f"，分簇窗口 {batch_cfg['cluster_window']}s")
+    ctx_neighbors = settings.get_context_config()["neighbors"]
+    runlog.log("判定上下文：" + (f"附加上文 {ctx_neighbors} 条（只读，不转待办）"
+                                 if ctx_neighbors else "关闭（单条判定）"))
     if min_time is None:
         runlog.log("起始时间限制：无（从头监听全部历史）")
     else:
@@ -234,7 +288,10 @@ def _run_round_unlocked(backend=None) -> CollectResult:
                      Path(accounts.dingtalk_plain_for_reading()).is_file() or
                      any(Path(accounts.wechat_plain_for_reading()).glob("msg_*.plain")))
     if not qq_path:
-        runlog.warn("QQ 明文库不存在（QQ 部分将跳过；微信/钉钉不受影响）")
+        runlog.log_limited("QQ 明文库不存在（QQ 部分将跳过；微信/钉钉不受影响）",
+                           "WARN", key="qq-plain-missing")
+    else:
+        runlog.log_recovered("qq-plain-missing", "QQ 明文库已就绪")
 
     if not any_plain:
         # 三个平台明文库都没有、也未勾选监听：只跑一轮到期推送（与旧行为一致）
@@ -248,6 +305,7 @@ def _run_round_unlocked(backend=None) -> CollectResult:
             cluster_window=batch_cfg["cluster_window"],
         )
         result.msg_db_missing = True
+        _log_token_summary(_ledger_before)
         return result
 
     result = collect_once(
@@ -257,6 +315,9 @@ def _run_round_unlocked(backend=None) -> CollectResult:
         only_peers=peers,
         min_time=min_time,
         peer_ranges=peer_ranges,
+        # 每条消息处理前重读监听范围：扫描中途清空/取消监听 → 立即中止本轮，
+        # 不再把剩余历史消息送 LLM（省 token，也不再产生新审批）。
+        scope_provider=settings.get_effective_monitor_peers,
         auto_approve=settings.get_auto_approve(),
         media_config=media_config, llm_config=llm_config,
         on_log=runlog.log, on_warn=runlog.warn, on_error=runlog.error,
@@ -266,7 +327,9 @@ def _run_round_unlocked(backend=None) -> CollectResult:
     result.msg_db_missing = not any_plain
 
     if result.found or result.monitor_none:
-        runlog.log(f"扫描完成：共 {result.found} 条，本次需处理 {result.new} 条")
+        runlog.log(f"扫描完成：共 {result.found} 条，本次需处理 {result.new} 条"
+                   + ("（监听范围被清空，本轮已中止）" if result.scope_aborted else ""))
+    _log_token_summary(_ledger_before)
     if result.failed:
         runlog.warn(f"本轮有 {result.failed} 条判定/写库失败，下轮重试")
     return result
@@ -275,8 +338,18 @@ def _run_round_unlocked(backend=None) -> CollectResult:
 # ---------------------------------------------------------------- 循环
 
 def collect_loop(interval: int | None = None,
-                 refresh_interval: int | None = None) -> None:
-    """阻塞式周期循环；单轮失败不中断。每轮重读设置里的间隔。"""
+                 refresh_interval: int | None = None,
+                 *, startup_delay: float | None = None) -> None:
+    """阻塞式周期循环；单轮失败不中断。每轮重读设置里的间隔。
+
+    ``startup_delay``：冷启动宽限期。GUI 首屏要编译 QML、构建场景图，此时
+    若立刻跑三平台解密 + 全量扫描会把 CPU 占满、界面卡住数秒。宽限期内只
+    休眠不干活，让界面先响应。传 0 可关闭（测试/无界面脚本用）。
+    """
+    delay = config.startup_delay if startup_delay is None else startup_delay
+    if delay and delay > 0:
+        time.sleep(delay)
+        runlog.log(f"启动宽限期 {delay:.0f}s 结束，开始首轮采集")
     last_refresh = 0.0
     while True:
         iv = settings.get_intervals()
@@ -287,19 +360,19 @@ def collect_loop(interval: int | None = None,
             try:
                 refresh_snapshot()
             except Exception as e:  # noqa: BLE001
-                runlog.error(f"刷新 QQ 快照异常：{type(e).__name__}: {e}")
+                runlog.exception(f"刷新 QQ 快照异常：{type(e).__name__}: {e}")
             try:
                 refresh_wechat_snapshot()
             except Exception as e:  # noqa: BLE001
-                runlog.error(f"刷新微信快照异常：{type(e).__name__}: {e}")
+                runlog.exception(f"刷新微信快照异常：{type(e).__name__}: {e}")
             try:
                 refresh_dingtalk_snapshot()
             except Exception as e:  # noqa: BLE001
-                runlog.error(f"刷新钉钉快照异常：{type(e).__name__}: {e}")
+                runlog.exception(f"刷新钉钉快照异常：{type(e).__name__}: {e}")
         try:
             run_round()
         except Exception as e:  # noqa: BLE001 —— 单轮失败不打断常驻循环
-            runlog.error(f"采集轮次异常：{type(e).__name__}: {e}")
+            runlog.exception(f"采集轮次异常：{type(e).__name__}: {e}")
         time.sleep(interval)
 
 
@@ -318,7 +391,12 @@ def refresh_all_and_scan() -> dict:
         refresh_dingtalk_snapshot()
     except Exception as e:  # noqa: BLE001
         runlog.error(f"刷新钉钉失败：{type(e).__name__}: {e}")
-    return run_round().as_dict()
+    try:
+        return run_round().as_dict()
+    except Exception as e:  # noqa: BLE001 —— 手动扫描失败要留明确结果，不能冒成笼统的后台线程异常
+        runlog.exception(f"手动扫描失败：{type(e).__name__}: {e}")
+        return {"found": 0, "new": 0, "scanned": 0, "pending": 0,
+                "errors": [f"{type(e).__name__}: {e}"]}
 
 
 __all__ = [

@@ -37,6 +37,46 @@ _CONTINUATION_RE = re.compile(
 # 修正/改期信号（用于给合并结果打 is_correction，触发写库归并）
 _CORRECTION_RE = re.compile(r"更正|改为|改到|调整到|改期|延期|推迟|提前|时间不变|地点不变|原定")
 
+# P0-11：共享事项词/时间词/链接之一。规则 b（短时间 + 双方短文本）并簇前必须
+# 校验两条消息至少共享一个有意义的信号，避免「周五开会」+「交电费」这类
+# 60 秒内的独立短消息被误并成一簇、第二条被代表消息吞掉。
+_URL_RE = re.compile(r"https?://|www\.|bit\.ly/|t\.cn/", re.I)
+# 事项词复用规则层的事件词表；这里只取数字/日期/时刻与常见事项后缀做粗提取，
+# 不 import fallback 以免形成 llm 内部循环依赖（fallback 不引用 cluster，其实安全，
+# 但保持 cluster 自含更利于单测）。
+_TOPIC_WORDS = (
+    "会议", "开会", "培训", "讲座", "考试", "作业", "报名", "缴费", "截止",
+    "活动", "比赛", "答辩", "班会", "团建", "论文", "报告", "材料", "提交",
+    "选举", "评教", "志愿", "面试", "体检", "请假", "值日", "值周",
+)
+
+
+def _signals(text: str) -> set[str]:
+    """从文本抽取可共享的信号集合：事项词 / 日期 / 时刻 / 链接 / 事件编号。"""
+    t = (text or "").strip()
+    out: set[str] = set()
+    for w in _TOPIC_WORDS:
+        if w in t:
+            out.add("w:" + w)
+    for m in re.finditer(r"\d{1,2}\s*[月/.\-]\s*\d{1,2}|\d{1,2}\s*[日号]", t):
+        out.add("d:" + m.group(0).replace(" ", ""))
+    for m in re.finditer(r"\d{1,2}\s*[:：点时]\s*\d{0,2}", t):
+        out.add("t:" + m.group(0).replace(" ", ""))
+    for m in _URL_RE.finditer(t):
+        out.add("u:" + m.group(0).lower())
+    # 「周X / 下周X / 今天明天」等相对时间词
+    for m in re.finditer(r"(本周|下周|周|星期)[一二三四五六日天]|今天|明天|后天|大后天", t):
+        out.add("r:" + m.group(0))
+    return out
+
+
+def _share_signal(a: str, b: str) -> bool:
+    """两条消息是否共享至少一个事项词/时间词/链接（P0-11 并簇约束）。"""
+    sa, sb = _signals(a), _signals(b)
+    if not sa or not sb:
+        return False
+    return bool(sa & sb)
+
 
 @dataclass
 class MessageCluster:
@@ -84,7 +124,9 @@ def group_messages(messages: list[Message],
     - 相邻两条间隔 <= window 秒才可能同簇；
     - 满足以下任一条件才真正合并：
         a) 后一条命中延续词（补充/更正/改到...），明确依附上文；
-        b) 两条都是通知候选且时间在同一分钟内的短消息（很可能是同一事件的碎片）。
+        b) 两条都在 60 秒内、都是短文本，且**共享事项词/时间词/链接之一**。
+           P0-11：仅凭「时间近 + 都短」会把「周五开会」+「交电费」这类
+           独立事项误并成一簇，第二条随后被代表消息吞掉 —— 必须加共享信号约束。
       否则即使时间接近也保持独立，避免把无关通知错误合并。
 
     返回按首条消息时间正序排列的簇列表。
@@ -105,9 +147,11 @@ def group_messages(messages: list[Message],
                 if is_continuation(msg):
                     last.messages.append(msg)
                     placed = True
-                # 规则 b：极短时间内（<=60s）的多条短文本 → 可能是同一事件碎片
+                # 规则 b：极短时间内（<=60s）的多条短文本 → 可能是同一事件碎片。
+                # P0-11：额外要求共享事项词/时间词/链接，防止独立事项被误并吞掉。
                 elif (msg.time - tail.time) <= 60 and len(_text_of(msg)) <= 60 \
-                        and len(_text_of(tail)) <= 60:
+                        and len(_text_of(tail)) <= 60 \
+                        and _share_signal(_text_of(msg), _text_of(tail)):
                     last.messages.append(msg)
                     placed = True
         if not placed:

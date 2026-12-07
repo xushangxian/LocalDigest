@@ -28,6 +28,19 @@ def _getint(name: str, default: int) -> int:
         return default
 
 
+def _getfloat(name: str, default: float) -> float:
+    try:
+        return float(os.getenv(name, default))
+    except (TypeError, ValueError):
+        return default
+
+
+def _under_base(value: str) -> Path:
+    """环境变量里的相对路径按 BASE_DIR 解析（避免换 CWD 日志跑偏）。"""
+    path = Path(value)
+    return path if path.is_absolute() else (BASE_DIR / path)
+
+
 @dataclass
 class Config:
     host: str = os.getenv("LOCALDIGEST_HOST", "127.0.0.1")
@@ -35,8 +48,9 @@ class Config:
     token: str = os.getenv("LOCALDIGEST_TOKEN", "")
     data_dir: Path = field(default_factory=lambda: Path(
         os.getenv("LOCALDIGEST_DATA_DIR") or (BASE_DIR / "data")))
-    log_dir: Path = field(default_factory=lambda: Path(
-        os.getenv("LOCALDIGEST_LOG_DIR") or (BASE_DIR / "logs")))
+    # 相对路径按 BASE_DIR（源码根 / 打包版 exe 目录）解析，不再相对当前工作目录。
+    log_dir: Path = field(default_factory=lambda: _under_base(
+        os.getenv("LOCALDIGEST_LOG_DIR") or "logs"))
     llm_backend: str = os.getenv("LLM_BACKEND", "ollama")
     llm_ollama_endpoint: str = os.getenv("LLM_OLLAMA_ENDPOINT", "http://127.0.0.1:11434")
     llm_ollama_model: str = os.getenv("LLM_OLLAMA_MODEL", "qwen3.6:35b")
@@ -48,6 +62,11 @@ class Config:
     msg_db_path: str = os.getenv("LOCALDIGEST_MSG_DB", "data/nt_msg.plain")
     group_names_file: str = os.getenv("LOCALDIGEST_GROUP_NAMES", "data/group_names.json")
     scan_interval: int = _getint("LOCALDIGEST_SCAN_INTERVAL", 60)
+    # 启动宽限期：GUI/QML 首屏加载期不做解密+全量扫描，避免冷启动 CPU 尖峰。
+    # 0 = 关闭宽限（测试/服务脚本用）；默认 6 秒覆盖 QML 组件初始化。
+    startup_delay: float = _getfloat("LOCALDIGEST_STARTUP_DELAY", 6.0)
+    # 后台取钥线程启动额外延后（与采集线程错峰，进一步分散冷启动负载）。
+    key_capture_delay: float = _getfloat("LOCALDIGEST_KEY_DELAY", 12.0)
 
     # 定时刷新（重新解密 QQ 源库刷新明文快照，纳入新消息，含 WAL）
     qq_db_source: str = os.getenv("LOCALDIGEST_QQ_DB", "")

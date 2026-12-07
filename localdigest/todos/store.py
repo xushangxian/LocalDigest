@@ -33,7 +33,10 @@ CREATE TABLE IF NOT EXISTS todos (
     time_confidence REAL,
     time_reason TEXT,
     action_date TEXT,
-    event_day TEXT
+    event_day TEXT,
+    caldav_uid TEXT DEFAULT '',
+    caldav_synced_at TEXT,
+    caldav_remote_modified TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_todos_due ON todos(due_at);
 CREATE INDEX IF NOT EXISTS idx_todos_done ON todos(done);
@@ -68,17 +71,23 @@ CREATE TABLE IF NOT EXISTS analysis_log (
     name_list_matches TEXT DEFAULT '[]',
     name_list_summary TEXT DEFAULT '',
     event_day TEXT,
-    is_signup INTEGER DEFAULT 0
+    is_signup INTEGER DEFAULT 0,
+    change_type TEXT DEFAULT '',
+    target_key TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_analysis_log_time ON analysis_log(analyzed_at);
 
 CREATE TABLE IF NOT EXISTS blocked_hashes (
     request_hash TEXT PRIMARY KEY,
+    source_message_key TEXT,
     created_at TEXT
 );
 
+-- P0-7：source_message_key（消息身份，稳定）与 request_hash（措辞哈希，易变）并存。
+-- 模型改标题后 request_hash 漂移，靠 source_message_key 仍能命中人工屏蔽/修正。
 CREATE TABLE IF NOT EXISTS feedback (
     request_hash TEXT PRIMARY KEY,
+    source_message_key TEXT,
     title TEXT,
     note TEXT,
     category TEXT,
@@ -86,6 +95,12 @@ CREATE TABLE IF NOT EXISTS feedback (
     due_at TEXT,
     updated_at TEXT
 );
+
+-- 注意：idx_blocked_msgkey / idx_feedback_msgkey 刻意不放在本 SCHEMA 脚本里。
+-- source_message_key 是后加列，老库的这两张表仍是无该列的旧结构；
+-- CREATE TABLE IF NOT EXISTS 不会重建旧表，若此处就 CREATE INDEX 会
+-- 「no such column: source_message_key」直接让 executescript 中断、程序起不来。
+-- 这两条索引改在迁移（ALTER TABLE 补列）之后建，见 ensure_schema_sync / init_db。
 
 -- 事件身份索引：把「原通知 + 多次改期」归一到同一件事，用于改期覆盖旧待办。
 -- event_key = hash(account|群|归一化标题)，刻意不含 due_at（时间变了仍是同一件事）。
@@ -110,6 +125,19 @@ CREATE TABLE IF NOT EXISTS notice_event_history (
     changed_at TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_event_history_key ON notice_event_history(event_key);
+
+-- P2-E：待办↔消息 多对多溯源。todos.source_message_key 仅存主消息（兼容旧版），
+-- 改期/多条同事件消息通过本表全量关联，供待办详情列出「来源消息」。
+CREATE TABLE IF NOT EXISTS todo_message_links (
+    todo_id      TEXT NOT NULL,
+    message_key  TEXT NOT NULL,
+    account      TEXT DEFAULT '',
+    role         TEXT DEFAULT 'source',   -- source / correction / derived
+    created_at   TEXT DEFAULT (datetime('now')),
+    PRIMARY KEY (todo_id, message_key)
+);
+CREATE INDEX IF NOT EXISTS idx_todo_links_msg ON todo_message_links(message_key);
+CREATE INDEX IF NOT EXISTS idx_todo_links_todo ON todo_message_links(todo_id);
 """
 
 # 老库增量迁移：SQLite 无「ADD COLUMN IF NOT EXISTS」，靠 try 容错补齐后加的列
@@ -146,6 +174,19 @@ MIGRATIONS = [
     "ALTER TABLE todos ADD COLUMN event_day TEXT",
     "ALTER TABLE analysis_log ADD COLUMN event_day TEXT",
     "ALTER TABLE analysis_log ADD COLUMN is_signup INTEGER DEFAULT 0",
+    # P0-7：屏蔽/反馈增加稳定的消息身份键，措辞漂移后仍能命中
+    "ALTER TABLE blocked_hashes ADD COLUMN source_message_key TEXT",
+    "ALTER TABLE feedback ADD COLUMN source_message_key TEXT",
+    # 修改关联：change_type='modification' 表示这条判定是对既有事项的修改，
+    # target_key 指向被修改的待办 id（已审批）或原审批行 message_key（未审批）。
+    # 不建索引（老库缺列时建索引会让启动崩溃），只做幂等补列。
+    "ALTER TABLE analysis_log ADD COLUMN change_type TEXT DEFAULT ''",
+    "ALTER TABLE analysis_log ADD COLUMN target_key TEXT",
+    # CalDAV 双向同步：UID 与远端 LAST-MODIFIED 指纹，用于双向映射和防回环。
+    # 均带默认值/可空，老库缺列时幂等补列，不影响既有判定链。
+    "ALTER TABLE todos ADD COLUMN caldav_uid TEXT DEFAULT ''",
+    "ALTER TABLE todos ADD COLUMN caldav_synced_at TEXT",
+    "ALTER TABLE todos ADD COLUMN caldav_remote_modified TEXT",
 ]
 
 
@@ -157,11 +198,19 @@ def ensure_schema_sync(conn) -> None:
             conn.execute(stmt)
         except Exception:
             pass  # 列已存在
-    try:
-        conn.execute("CREATE INDEX IF NOT EXISTS idx_todos_account ON todos(account)")
-        conn.execute("CREATE INDEX IF NOT EXISTS idx_analysis_account ON analysis_log(account)")
-    except Exception:
-        pass
+    # 索引统一在迁移之后建：source_message_key 是后加列，老库表旧结构下
+    # 在 SCHEMA 里建索引会报 no such column，故 SCHEMA 不含这两条，全在这里幂等补建。
+    for _idx in (
+        "CREATE INDEX IF NOT EXISTS idx_todos_account ON todos(account)",
+        "CREATE INDEX IF NOT EXISTS idx_todos_caldav_uid ON todos(caldav_uid)",
+        "CREATE INDEX IF NOT EXISTS idx_analysis_account ON analysis_log(account)",
+        "CREATE INDEX IF NOT EXISTS idx_blocked_msgkey ON blocked_hashes(source_message_key)",
+        "CREATE INDEX IF NOT EXISTS idx_feedback_msgkey ON feedback(source_message_key)",
+    ):
+        try:
+            conn.execute(_idx)
+        except Exception:
+            pass  # 老库缺列等异常不阻断启动；下次补列成功后再建
     conn.commit()
 
 _conn: aiosqlite.Connection | None = None
@@ -180,7 +229,32 @@ async def init_db() -> None:
     _conn.row_factory = aiosqlite.Row
     await _conn.executescript(SCHEMA)
     await _apply_migrations()
+    # 索引统一在迁移之后建（同 ensure_schema_sync）：source_message_key 是后加列，
+    # 老库旧表结构下若在 SCHEMA 里建索引会报 no such column，故这里幂等补建。
+    for _idx in (
+        "CREATE INDEX IF NOT EXISTS idx_todos_account ON todos(account)",
+        "CREATE INDEX IF NOT EXISTS idx_todos_caldav_uid ON todos(caldav_uid)",
+        "CREATE INDEX IF NOT EXISTS idx_analysis_account ON analysis_log(account)",
+        "CREATE INDEX IF NOT EXISTS idx_blocked_msgkey ON blocked_hashes(source_message_key)",
+        "CREATE INDEX IF NOT EXISTS idx_feedback_msgkey ON feedback(source_message_key)",
+    ):
+        try:
+            await _conn.execute(_idx)
+        except Exception:
+            pass  # 老库缺列等异常不阻断启动
     await _conn.commit()
+    # P1 影子表：老库自动补齐。aiosqlite 须 await，不能复用同步的 shadow.ensure_schema
+    try:
+        from localdigest import shadow
+        await _conn.executescript(shadow.SCHEMA)
+        for _stmt in shadow.MIGRATIONS:
+            try:
+                await _conn.execute(_stmt)
+            except Exception:  # noqa: BLE001 —— 列已存在
+                pass
+        await _conn.commit()
+    except Exception:  # noqa: BLE001 —— 影子表失败不影响主库可用
+        pass
 
 
 async def _apply_migrations() -> None:
@@ -196,6 +270,54 @@ async def close_db() -> None:
     if _conn is not None:
         await _conn.close()
         _conn = None
+
+
+def link_todo_message(conn, todo_id: str, message_key: str | None,
+                      account: str = "", role: str = "source") -> None:
+    """P2-E：把一条来源消息关联到待办（幂等，旁路，异常全吞不影响主链）。
+
+    老库缺表时静默跳过——下次 ensure_schema_sync 建表后自然生效。
+    """
+    if not todo_id or not message_key:
+        return
+    try:
+        conn.execute(
+            "INSERT OR IGNORE INTO todo_message_links(todo_id, message_key, account, role) "
+            "VALUES(?,?,?,?)", (todo_id, message_key, account or "", role))
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def todo_sources(conn, todo_id: str) -> list[dict]:
+    """待办的全部来源消息（P2-E，供详情展示）。表不存在时返回空。
+
+    JOIN analysis_log 补齐正文/发送人/群名/平台，避免 UI 只能显示内部 message_key。
+    message_key 全局唯一，按它 JOIN 即可，不额外限定 account（老数据 account 可能为空）。
+    """
+    try:
+        rows = conn.execute(
+            "SELECT l.message_key, l.account, l.role, l.created_at, "
+            "       a.content AS source_text, a.sender AS source_sender, "
+            "       a.group_name AS source_group, a.table_name AS platform "
+            "FROM todo_message_links l "
+            "LEFT JOIN analysis_log a ON a.message_key = l.message_key "
+            "WHERE l.todo_id=? ORDER BY l.created_at, l.message_key",
+            (todo_id,)).fetchall()
+        out = []
+        for r in rows:
+            d = dict(r)
+            # QML 侧直接拿到可读标签，不必在 delegate 里维护 role→文案映射。
+            d["roleText"] = "改期消息" if d.get("role") == "correction" else "原始消息"
+            out.append(d)
+        return out
+    except Exception:  # noqa: BLE001 —— 老库缺列/缺表时退回最小查询，绝不阻塞 GUI
+        try:
+            rows = conn.execute(
+                "SELECT message_key, account, role, created_at FROM todo_message_links "
+                "WHERE todo_id=? ORDER BY created_at", (todo_id,)).fetchall()
+            return [dict(r) for r in rows]
+        except Exception:  # noqa: BLE001
+            return []
 
 
 async def create_todo(data: dict) -> dict:

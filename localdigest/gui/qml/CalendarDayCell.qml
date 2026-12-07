@@ -52,8 +52,8 @@ Rectangle {
         anchors.centerIn: parent
         text: cell.label
         visible: cell.label !== ""
-        // 选中态是深蓝实底，文字固定纯白，不跟随 onAccent 的主题切换。
-        color: cell.selected ? "#FFFFFF"
+        // 选中态是强调色实底：浅色主题白字、深色主题（墨夜）深墨字，统一走 onAccent。
+        color: cell.selected ? Theme.accentText
              : (cell.isToday ? Theme.accent
                              : (cell.inMonth ? Theme.textMain : Theme.subtle))
         opacity: cell.inMonth ? 1.0 : 0.75
@@ -68,7 +68,7 @@ Rectangle {
         width: 5
         height: 5
         radius: Theme.radiusPill
-        color: cell.selected ? "#FFFFFF" : Theme.accent
+        color: cell.selected ? Theme.accentText : Theme.accent
         anchors.horizontalCenter: parent.horizontalCenter
         anchors.bottom: parent.bottom
         anchors.bottomMargin: 5

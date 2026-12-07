@@ -18,6 +18,8 @@ Item {
     property string initialDue: ""
     property bool statusDone: false
     property bool initialStatusDone: false
+    // P2-E：编辑/详情弹窗中的来源消息（含改期消息），打开时从 bridge 读取。
+    property var sources: []
     signal closed()
 
     anchors.fill: parent
@@ -34,6 +36,7 @@ Item {
         cancelText: "取消"
         closeOnConfirm: false
         closeOnCancel: false
+        maxBodyHeight: 300
         onConfirmed: sheet.save()
         onCanceled: sheet.close()
 
@@ -117,6 +120,7 @@ Item {
             objectName: "editNote"
             Layout.fillWidth: true
             minHeight: 84
+            maxHeight: 120
             placeholderText: "补充说明、AI 摘要或需要记住的要点…"
         }
 
@@ -157,6 +161,78 @@ Item {
             font.pixelSize: Theme.fontSizeAux
             wrapMode: Text.WordWrap
         }
+
+        // P2-E：来源消息（原始 + 改期）。只列前 5 条，且区域限高可滚动；
+        // 长原文不再把保存/取消按钮顶出屏幕。
+        ColumnLayout {
+            visible: sheet.sources.length > 0
+            Layout.fillWidth: true
+            spacing: Theme.spacingXs
+
+            Text {
+                Layout.fillWidth: true
+                text: "来源消息（" + sheet.sources.length + " 条）"
+                color: Theme.muted
+                font.family: Theme.fontFamily
+                font.pixelSize: Theme.fontSizeAux
+            }
+
+            Flickable {
+                id: sourcesScroll
+                Layout.fillWidth: true
+                Layout.preferredHeight: Math.min(sourcesContent.implicitHeight, 132)
+                clip: true
+                contentWidth: width
+                contentHeight: sourcesContent.implicitHeight
+                boundsBehavior: Flickable.StopAtBounds
+
+                ColumnLayout {
+                    id: sourcesContent
+                    width: sourcesScroll.width
+                    spacing: Theme.spacingXs
+
+                    Repeater {
+                        model: sheet.sources.slice(0, 5)
+                        delegate: Column {
+                            required property var modelData
+                            Layout.fillWidth: true
+                            spacing: 0
+
+                            Text {
+                                width: parent.width
+                                text: (modelData.roleText || "来源消息")
+                                      + (modelData.source_group ? " · " + modelData.source_group : "")
+                                      + (modelData.source_sender ? " · " + modelData.source_sender : "")
+                                color: Theme.faint
+                                font.family: Theme.fontFamily
+                                font.pixelSize: Theme.fontSizeAux
+                                elide: Text.ElideRight
+                            }
+                            LinkText {
+                                visible: !!modelData.source_text
+                                width: parent.width
+                                text: modelData.source_text || ""
+                                color: Theme.faint
+                                fontPixelSize: Theme.fontSizeAux
+                                maximumLineCount: 2
+                                elide: Text.ElideRight
+                                onLinkActivated: (url) => { if (sheet.bridge) sheet.bridge.openUrl(url) }
+                                onLinkCopied: (url) => { if (sheet.bridge) sheet.bridge.copyText(url) }
+                            }
+                        }
+                    }
+
+                    Text {
+                        visible: sheet.sources.length > 5
+                        Layout.fillWidth: true
+                        text: "另有 " + (sheet.sources.length - 5) + " 条，可在待办详情中展开查看"
+                        color: Theme.faint
+                        font.family: Theme.fontFamily
+                        font.pixelSize: Theme.fontSizeAux
+                    }
+                }
+            }
+        }
     }
 
     function open(todoRow) {
@@ -176,6 +252,7 @@ Item {
         catSelect.currentKey = catKey
         impSelect.currentKey = impKey
         errorText.text = ""
+        sources = bridge.todoSources(todoRow) || []
         _show()
     }
 
@@ -194,6 +271,7 @@ Item {
         catSelect.currentKey = catKey
         impSelect.currentKey = impKey
         errorText.text = ""
+        sources = []
         _show()
     }
 
@@ -208,6 +286,7 @@ Item {
         opened = false
         creating = false
         row = -1
+        sources = []
         errorText.text = ""
         if (dialog.previousFocusItem
                 && typeof dialog.previousFocusItem.forceActiveFocus === "function") {

@@ -8,8 +8,10 @@ TextArea {
     id: control
 
     property int minHeight: 88
+    // 长文本只在框内滚动，不随内容无限撑高弹窗。
+    property int maxHeight: 200
 
-    implicitHeight: minHeight
+    implicitHeight: Math.min(minHeight, maxHeight)
     color: Theme.textMain
     placeholderTextColor: Theme.subtle
     font.family: Theme.fontFamily

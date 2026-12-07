@@ -8,12 +8,15 @@ Rectangle {
     id: panel
 
     property var record: ({})
+    property var bridge   // 通知原文里的链接交给 bridge.openUrl / copyText
     property int row: -1
     property bool hasSelection: row >= 0 && record && record.messageKey !== undefined
     property bool hasIdentityInfo: (record.identityText || "") !== ""
                                    || (record.relatedText || "") !== ""
                                    || (record.unrelatedText || "") !== ""
                                    || (record.reasonText || "") !== ""
+                                   || (record.hitSourceText || "") !== ""
+                                   || (record.hitEvidenceText || "") !== ""
                                    || (record.identitySnapshot || "") !== ""
     property bool hasNameListInfo: (record.nameListText || "") !== ""
                                    || (record.nameListSummary || "") !== ""
@@ -176,15 +179,13 @@ Rectangle {
                     font.pixelSize: Theme.fontSizeCaption
                     font.weight: Theme.fontWeightMedium
                 }
-                Text {
+                LinkText {
                     Layout.fillWidth: true
                     text: panel.record.content || ""
                     color: Theme.textMain
-                    font.family: Theme.fontFamily
-                    font.pixelSize: Theme.fontSizeBody
-                    lineHeight: Theme.lineHeightNormal
-                    wrapMode: Text.WordWrap
-                    textFormat: Text.PlainText
+                    fontPixelSize: Theme.fontSizeBody
+                    onLinkActivated: (url) => { if (panel.bridge) panel.bridge.openUrl(url) }
+                    onLinkCopied: (url) => { if (panel.bridge) panel.bridge.copyText(url) }
                 }
 
                 Text {
@@ -230,6 +231,26 @@ Rectangle {
                     text: (panel.record.identityText || "") +
                           ((panel.record.suggestText || "") !== "" ? " · " + panel.record.suggestText : "")
                     tone: panel.record.identityTone || "neutral"
+                }
+
+                // 命中来源与原有关联结论正交：OCR 命中时仍显示原来的「与我有关」，
+                // 这里只补充证据来自正文、图片名单还是两者兼有。
+                AppBadge {
+                    visible: (panel.record.hitSourceText || "") !== ""
+                    text: "命中来源 · " + (panel.record.hitSourceText || "")
+                    tone: panel.record.hitSourceTone || "neutral"
+                }
+
+                Text {
+                    visible: (panel.record.hitEvidenceText || "") !== ""
+                    Layout.fillWidth: true
+                    text: "命中证据：" + (panel.record.hitEvidenceText || "")
+                    color: Theme.muted
+                    font.family: Theme.fontFamily
+                    font.pixelSize: Theme.fontSizeAux
+                    lineHeight: Theme.lineHeightNormal
+                    wrapMode: Text.WordWrap
+                    textFormat: Text.PlainText
                 }
 
                 Text {
@@ -304,6 +325,30 @@ Rectangle {
                     tone: panel.record.nameListTone || "neutral"
                 }
 
+                // 未设置本群身份：醒目提醒条，引导用户去设置后再核对名单
+                Rectangle {
+                    visible: (panel.record.nameListSummary || "").indexOf("未设置") >= 0
+                    Layout.fillWidth: true
+                    implicitHeight: idHintText.implicitHeight + Theme.spacingSm * 2
+                    radius: Theme.radiusSmall
+                    color: Theme.warningBg
+
+                    Text {
+                        id: idHintText
+                        anchors.fill: parent
+                        anchors.margins: Theme.spacingSm
+                        text: "⚠ 未设置本群身份：名单图无法与您比对。"
+                              + "请到「设置 → 我的身份」为该群配置称呼后，"
+                              + "名单类通知才会正确判断您是否在名单中。"
+                        color: "#8A5A00"
+                        font.family: Theme.fontFamily
+                        font.pixelSize: Theme.fontSizeAux
+                        lineHeight: Theme.lineHeightNormal
+                        wrapMode: Text.WordWrap
+                        textFormat: Text.PlainText
+                    }
+                }
+
                 Text {
                     visible: (panel.record.nameListSummary || "") !== ""
                     Layout.fillWidth: true
@@ -350,12 +395,14 @@ Rectangle {
             }
             AppButton {
                 objectName: "detailRejectButton"
+                enabled: !panel.record || panel.record.status !== "rule_dropped"
                 text: "拒绝"
                 variant: "danger"
                 onClicked: panel.rejectRequested(panel.row)
             }
             AppButton {
                 objectName: "detailApproveButton"
+                enabled: !panel.record || panel.record.status !== "rule_dropped"
                 text: "批准"
                 variant: "primary"
                 onClicked: panel.approveRequested(panel.row, panel.record.suggestTitle || "")

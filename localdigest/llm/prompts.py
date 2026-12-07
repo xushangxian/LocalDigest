@@ -16,8 +16,8 @@ NOTICE_PROMPT = """你是通知识别助手。判断消息是否为「通知」�
 
 【category 只能取以下英文值之一，不要输出中文】
 homework：作业、报告、材料、论文提交
-exam：考试、测验、报名、资格审查
-activity：讲座、培训、宣讲、班会、比赛、志愿、团建、招聘会
+exam：考试、测验、资格审查（只有「报名考试/资格审核」才归 exam）
+activity：讲座、培训、宣讲、班会、比赛、志愿、志愿者招募、活动报名、团建、招聘会
 other：会议、缴费、停水停电、防诈骗提醒、调课、其他事务
 
 【importance】
@@ -41,7 +41,9 @@ low：仅告知性、无需行动
   每个元素带自己的 time_expr 和 due_at；绝不能把它们压成一条、只留一个日期。
 - 是通知的元素：{{"is_notice": true, "category": "activity", "importance": "mid", "title": "简短中文标题", "time_expr": "6月5日9:00", "due_at": "2026-06-05T09:00:00", "is_correction": false, "note": "时间；地点；要求"}}
 - 不是通知：输出 []。
-- title 不超过 20 字。note 用「；」分隔要点，无细节填 ""。
+- title 不超过 20 字，必须是原文里的**具体活动/事项名称**；禁止只写「报名」「招募」「现招募」「通知」或「报名：现招募」这类泛化短语。招募/活动报名类写成「<活动或项目名>招募」，不要丢掉活动主体。
+- note 用「；」分隔要点，无细节填 ""。
+- 原文里若有报名/详情链接（http:// 或 https:// 开头），必须**原样完整摘录**到 note 里（保留 # 等符号），不要省略或改写成「见链接」。
 - due_at 无时间信息填 null，格式必须是 YYYY-MM-DDTHH:MM:SS。
 
 【示例1】
@@ -68,7 +70,11 @@ low：仅告知性、无需行动
 消息：[2026-11-20 12:00 周四] 事项一：提交实习报告，截止11月23日
 事项二：完成网上评教，截止11月27日
 事项三：核对档案，截止12月2日
-→ [{{"is_notice": true, "category": "homework", "importance": "mid", "title": "提交实习报告", "time_expr": "11月23日", "due_at": "2026-11-23T23:59:59", "is_correction": false, "note": "截止11月23日"}}, {{"is_notice": true, "category": "other", "importance": "mid", "title": "完成网上评教", "time_expr": "11月27日", "due_at": "2026-11-27T23:59:59", "is_correction": false, "note": "截止11月27日"}}, {{"is_notice": true, "category": "other", "importance": "mid", "title": "核对档案", "time_expr": "12月2日", "due_at": "2026-12-02T23:59:59", "is_correction": false, "note": "截止12月2日"}}]"""
+→ [{{"is_notice": true, "category": "homework", "importance": "mid", "title": "提交实习报告", "time_expr": "11月23日", "due_at": "2026-11-23T23:59:59", "is_correction": false, "note": "截止11月23日"}}, {{"is_notice": true, "category": "other", "importance": "mid", "title": "完成网上评教", "time_expr": "11月27日", "due_at": "2026-11-27T23:59:59", "is_correction": false, "note": "截止11月27日"}}, {{"is_notice": true, "category": "other", "importance": "mid", "title": "核对档案", "time_expr": "12月2日", "due_at": "2026-12-02T23:59:59", "is_correction": false, "note": "截止12月2日"}}]
+
+【示例7·志愿者招募——标题必须带活动主体】
+消息：[2026-12-04 10:00 周五] 各位同学：现招募12月6号浙江省高校校园足球联赛啦啦队志愿者，报名截止12月4日13点，链接 https://example.com/signup
+→ [{{"is_notice": true, "category": "activity", "importance": "mid", "title": "浙江省高校校园足球联赛啦啦队志愿者招募", "time_expr": "12月4日13点", "due_at": "2026-12-04T13:00:00", "is_correction": false, "note": "12月6日13:30-16:30；新城校区田径场；报名截止12月4日13点；https://example.com/signup"}}]"""
 
 
 def _row(m: dict) -> str:
@@ -90,8 +96,8 @@ RETRY_PROMPT = """只输出一个 JSON 对象，不要数组、不要解释、�
 发送时间：{time}
 消息内容：{content}
 
-对象字段：is_notice（true/false）、category（homework/exam/activity/other）、importance（low/mid/high）、title（不超过20字）、time_expr（原文时间串，原样摘录，无则 null）、due_at（YYYY-MM-DDTHH:MM:SS 或 null，仅参考）、is_correction（是否改期 true/false）、note（要点，可空字符串）。
-含具体事项（会议/课程/活动/作业/缴费等）及时间/地点/对象之一就要输出 is_notice=true。time_expr 务必原样摘录原文时间；due_at 可留 null。出现「改为/延期/更正/原定X现Y」时 is_correction=true。"""
+对象字段：is_notice（true/false）、category（homework/exam/activity/other）、importance（low/mid/high）、title（不超过20字，必须是具体活动/事项名称，不得只写「报名/招募/现招募/通知」）、time_expr（原文时间串，原样摘录，无则 null）、due_at（YYYY-MM-DDTHH:MM:SS 或 null，仅参考）、is_correction（是否改期 true/false）、note（要点，可空字符串）。
+含具体事项（会议/课程/活动/作业/缴费等）及时间/地点/对象之一就要输出 is_notice=true。time_expr 务必原样摘录原文时间；due_at 可留 null。出现「改为/延期/更正/原定X现Y」时 is_correction=true。原文的 http/https 链接必须原样完整放进 note（含 # 等符号），不要省略。"""
 
 
 def render_prompt(template: str, **values) -> str:

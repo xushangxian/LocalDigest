@@ -37,7 +37,10 @@ class AppFacade(Protocol):
     def dedupe_todos(self) -> int: ...
 
     # ---------------------------------------------------------- 审批
-    def pending_approvals(self, limit: int = 200) -> list[dict]: ...
+    def pending_approvals(self, limit: int = 200,
+                          include_low_relevance: bool = False) -> list[dict]: ...
+    def needs_review_queue(self, limit: int = 200) -> list[dict]: ...
+    def filtered_records(self, limit: int = 200) -> list[dict]: ...
     def pending_count(self) -> int: ...
     def approve(self, message_key: str, title: str | None = None) -> dict: ...
     def reject(self, message_key: str) -> dict: ...
@@ -53,7 +56,10 @@ class AppFacade(Protocol):
     def intervals(self) -> dict: ...
     def llm_config(self) -> dict: ...
     def push_config(self) -> dict: ...
+    def sync_config(self) -> dict: ...
     def auto_approve(self) -> bool: ...
+    def classifier_config(self) -> dict: ...
+    def dedup_config(self) -> dict: ...
     def media_config(self) -> dict: ...
     def media_availability(self) -> dict: ...
     def save_ai_prompt(self, text: str) -> None: ...
@@ -174,13 +180,24 @@ class LocalFacade:
         return store_sync.dedupe_agent_todos()
 
     # ---------------------------------------------------------- 审批
-    def pending_approvals(self, limit=200):
+    def pending_approvals(self, limit=200, include_low_relevance=False):
         from localdigest import approval
-        return approval.pending_queue(limit=limit)
+        return approval.pending_queue(
+            limit=limit, include_low_relevance=include_low_relevance)
 
     def pending_count(self):
         from localdigest import approval
         return approval.pending_count()
+
+    def needs_review_queue(self, limit=200):
+        """P0-6：变更待人工恢复列表（曾拒绝/屏蔽且正文变化）。"""
+        from localdigest import approval
+        return approval.needs_review_queue(limit=limit)
+
+    def filtered_records(self, limit=200):
+        """规则层丢弃的审计记录（只读，不可审批）。"""
+        from localdigest import approval
+        return approval.filtered_queue(limit=limit)
 
     def approve(self, message_key, title=None):
         from localdigest import approval
@@ -228,9 +245,21 @@ class LocalFacade:
         from localdigest import settings
         return settings.get_push_config()
 
+    def sync_config(self):
+        from localdigest import settings
+        return settings.get_sync_config()
+
     def auto_approve(self):
         from localdigest import settings
         return settings.get_auto_approve()
+
+    def classifier_config(self):
+        from localdigest import settings
+        return settings.get_classifier_config()
+
+    def dedup_config(self):
+        from localdigest import settings
+        return settings.get_dedup_config()
 
     def media_config(self):
         from localdigest import settings
@@ -307,13 +336,35 @@ class LocalFacade:
         settings_store.store.update({"paths": paths})
         runlog.log(f"聊天记录存储位置已更新：QQ={qq or '自动'}；微信={wechat or '自动'}；"
                    f"钉钉={dingtalk or '自动'}", topic="paths")
+        # 路径变了，旧的「源库无变化」签名必须作废，否则下一次扫描会直接
+        # unchanged 跳过、永远读旧库——这就是「保存并重新识别」没反应的根因。
+        try:
+            from localdigest.runtime.snapshots import invalidate_source_signatures
+            invalidate_source_signatures()
+        except Exception:  # noqa: BLE001 —— 缓存清理失败不阻断保存
+            pass
+        # 账号显示名/会话列表缓存也随路径失效
+        try:
+            from localdigest.decrypt_service import clear_label_cache
+            clear_label_cache()
+        except Exception:  # noqa: BLE001
+            pass
         accounts.refresh_registry()
         qq_dbs = accounts.qq_db_candidates()
         wx_roots = accounts._wechat_root_dirs()
+        # 旧实现只看根目录是否存在 → 路径填对但目录下没有 message_*.db 时
+        # 界面仍显示「已找到」，用户只能逐个账号点解密去试。
+        wx_dbs: list[str] = []
+        try:
+            for a in accounts.detect_wechat_accounts():
+                wx_dbs.extend(str(p) for p in (a.get("message_dbs") or []))
+        except Exception:  # noqa: BLE001 —— 探测失败退回根目录判断
+            pass
         dt_bases = _dingtalk_bases(accounts)
         return {
             "qq": [str(p) for p in qq_dbs],
             "wechat": [str(p) for p in wx_roots],
+            "wechat_dbs": wx_dbs,
             "dingtalk": [str(p) for p in dt_bases],
             "qq_ok": bool(qq_dbs),
             "wechat_ok": bool(wx_roots),
@@ -336,8 +387,13 @@ class LocalFacade:
         return accounts.active_key(platform)
 
     def set_active_account(self, platform, key):
-        from localdigest import accounts
+        from localdigest import account_context, accounts
         accounts.set_active(platform, key)
+        # GUI 切号是唯一的账号切换入口：同步采集上下文，避免待办/台账仍按旧账号
+        # 计算 message_key。set_active 可能因 key 不在注册表而清除激活标记，
+        # 因此这里读回实际生效值而不是直接用入参。
+        effective = accounts.active_key(platform, refresh=False) or ""
+        account_context.set_account(effective)
 
     def monitor_peers(self):
         from localdigest import settings
@@ -475,8 +531,12 @@ class LocalFacade:
         return refresh_all_and_scan()
 
     def subscription_url(self):
+        from urllib.parse import urlencode
+
         from localdigest.config import config
-        return config.subscription_base_url() + "/calendar.ics"
+        base = config.subscription_base_url() + "/calendar.ics"
+        # token 走 query：空值时 URL 与旧版完全一致（兼容现有订阅与 endswith 断言）。
+        return base + "?" + urlencode({"token": config.token}) if config.token else base
 
     def ensure_dirs(self):
         from localdigest.config import config
@@ -491,15 +551,45 @@ class LocalFacade:
         return config.port
 
     def start_background(self):
-        """启动后台采集与自动取钥（daemon 线程，生命周期与 GUI 进程一致）。"""
+        """启动后台采集与自动取钥（daemon 线程，生命周期与 GUI 进程一致）。
+
+        两个线程都先经历一段启动宽限期，且取钥线程比采集线程更晚：冷启动时
+        QML 编译 + 三平台解密 + frida 挂进程若挤在同一秒，CPU 会瞬间跑满、
+        首屏卡顿。错峰后界面先可用，重活依次铺开。
+        """
         import threading
 
         from localdigest import runlog
+        from localdigest.config import config
         from localdigest.worker import auto_capture_qq_key, collect_loop
 
         threading.Thread(target=collect_loop, daemon=True).start()
-        runlog.log("后台采集线程已启动")
-        threading.Thread(target=auto_capture_qq_key, daemon=True).start()
+        runlog.log(f"后台采集线程已启动（宽限期 {config.startup_delay:.0f}s）")
+
+        def _delayed_key_capture():
+            if config.key_capture_delay > 0:
+                time.sleep(config.key_capture_delay)
+            auto_capture_qq_key()
+
+        import time
+        threading.Thread(target=_delayed_key_capture, daemon=True).start()
+        runlog.log(f"自动取钥线程已启动（宽限期 {config.key_capture_delay:.0f}s）")
+
+        # 手机日历同步：仅 caldav 模式 + 总开关开启时起线程（订阅/ICS 模式无需）。
+        # 导入 service 即注册待办写库钩子；未启用时钩子内部自行空转。
+        from localdigest import settings
+        from localdigest.sync import service as sync_service
+        sync_cfg = settings.get_sync_config()
+        if settings.calendar_sync_active():
+            threading.Thread(target=sync_service.run_loop, daemon=True).start()
+            runlog.log(
+                f"CalDAV 同步线程已启动（轮询 {sync_cfg['poll_interval']}s，"
+                f"下行 {'开' if sync_cfg['caldav_downlink'] else '关'}，"
+                f"上行 {'开' if sync_cfg['uplink'] else '关'}）")
+        else:
+            runlog.log(
+                f"CalDAV 同步未启用（连接模式 {sync_cfg['mode']}）——"
+                "设置→推送渠道→手机日历")
 
     def log_session_header(self):
         """启动时把排障必需的环境信息写进日志（换机器取钥失败时先看这里）。"""
@@ -518,10 +608,11 @@ class LocalFacade:
             admin = bool(ctypes.windll.shell32.IsUserAnAdmin())
         except Exception:  # noqa: BLE001
             admin = False
-        frida_ver = "未安装"
+        # 只探可用性不真 import：冷启动首屏阶段加载 frida（含原生扩展）要
+        # 几十毫秒，取钥线程稍后会自己 import。find_spec 足够回答「装没装」。
         try:
-            import frida
-            frida_ver = getattr(frida, "__version__", "未知")
+            import importlib.util
+            frida_ver = "已安装" if importlib.util.find_spec("frida") else "未安装"
         except Exception as e:  # noqa: BLE001
             frida_ver = f"不可用（{type(e).__name__}: {e}）"
         runlog.log("=" * 60)
@@ -549,3 +640,16 @@ class LocalFacade:
     def runlog_tail(self, n=300):
         from localdigest import runlog
         return runlog.tail(n)
+
+    def runlog_since_struct(self, seq):
+        """结构化增量（带真实 topic/level），供 GUI 准确分组。"""
+        from localdigest import runlog
+        return runlog.since_struct(seq)
+
+    def runlog_tail_struct(self, n=300):
+        from localdigest import runlog
+        return runlog.tail_struct(n)
+
+    def runlog_dir(self):
+        from localdigest.config import config
+        return str(config.log_dir)
